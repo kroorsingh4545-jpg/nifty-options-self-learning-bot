@@ -24,8 +24,11 @@ Rules (``research.yaml`` ``pcr_oi``):
   for OI the same strike table).
 * The close: Upstox's ``spot_closing_price`` is kept as ``api_close`` but used
   as ``close`` only when it did not JUMP: more than ``max_close_jump_pct`` away
-  from the last spot before 15:30 rejects it (owner decision 2026-12-01). 30 Nov
-  2026 is the example: 25,971.55 at 15:29, then a close of 26,150.55 (+0.69 %).
+  from BOTH the last spot before 15:30 and the average spot from
+  ``close_avg_from`` (15:00) to 15:29 rejects it (owner decisions 2026-12-01;
+  the same rule as the daily-candle check in ``research.audit.daily_close``:
+  a genuine close sits near one of the two). 30 Nov 2026 is the example:
+  25,971.55 at 15:29, average 25,964.89, close 26,150.55 (+0.69 % / +0.71 %).
   A FROZEN spot (the same value for ``close_freeze_minutes`` buckets up to 15:29;
   Upstox does this on many days, e.g. 15:15-15:29) is only a warning note: the
   close is still used. Frozen buckets, and a rejected close, are marked
@@ -61,7 +64,8 @@ class CloseCheck:
     flags: tuple[str, ...]  # why the close is rejected (never used)
     notes: tuple[str, ...]  # warnings only: the close is still used
     frozen_minutes: int
-    jump: float | None
+    jump: float | None  # api_close - the last spot before 15:30
+    avg_jump: float | None  # api_close - the average spot from close_avg_from to 15:29
     suspect_minutes: frozenset[str]
 
 
@@ -118,7 +122,7 @@ def oi_rows(data: Mapping[str, Any] | None) -> list[dict[str, Any]]:
 
 
 def check_close(points: Sequence[Mapping[str, Any]], api_close: float | None, s: PcrOiSection) -> CloseCheck:
-    """Reject a close that jumped away from the last spot; note (only) a spot that froze before the close."""
+    """Reject a close far from both the last spot and the half-hour average; note (only) a frozen spot."""
     close_hhmm = s.close_time.strftime("%H:%M")
     before: list[tuple[str, float]] = []
     for p in points:
@@ -128,7 +132,9 @@ def check_close(points: Sequence[Mapping[str, Any]], api_close: float | None, s:
     after = [str(p["time"]) for p in points if str(p["time"]) >= close_hhmm]
     flags: list[str] = []
     notes: list[str] = []
-    frozen, jump = 0, None
+    frozen, jump, avg_jump = 0, None, None
+    avg_from = s.close_avg_from.strftime("%H:%M")
+    window = [v for t, v in before if t >= avg_from]
     suspect: set[str] = set()
     if not before:
         flags.append(f"NO SPOT BEFORE {close_hhmm}")
@@ -146,14 +152,19 @@ def check_close(points: Sequence[Mapping[str, Any]], api_close: float | None, s:
         if api_close is not None:
             jump = round(api_close - last_v, 2)
             pct = 100 * jump / last_v
-            if abs(pct) > s.max_close_jump_pct:
-                flags.append(f"JUMP {jump:+,.2f} ({pct:+.2f} %) from {last_t} to the close {api_close:,.2f}")
+            avg = sum(window) / len(window) if window else last_v
+            avg_jump = round(api_close - avg, 2)
+            avg_pct = 100 * avg_jump / avg
+            if min(abs(pct), abs(avg_pct)) > s.max_close_jump_pct:
+                flags.append(f"JUMP {jump:+,.2f} ({pct:+.2f} %) from {last_t} and {avg_pct:+.2f} % from the "
+                             f"{avg_from}-{last_t} average {avg:,.2f} to the close {api_close:,.2f}")
     if api_close is None:
         flags.append("NO CLOSE FROM UPSTOX")
     if flags:
         suspect.update(after)
     return CloseCheck(api_close=api_close, close=None if flags else api_close, flags=tuple(flags),
-                      notes=tuple(notes), frozen_minutes=frozen, jump=jump, suspect_minutes=frozenset(suspect))
+                      notes=tuple(notes), frozen_minutes=frozen, jump=jump, avg_jump=avg_jump,
+                      suspect_minutes=frozenset(suspect))
 
 
 def pcr_reject_reason(data: Mapping[str, Any] | None, previous_spots: Sequence[float], s: PcrOiSection) -> str | None:

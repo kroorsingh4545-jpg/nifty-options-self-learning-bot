@@ -56,7 +56,9 @@ pcr_oi:
   complete_at: "15:40"              # a PCR day is kept only when its last bucket is 15:40 ...
   ready_at: "15:40"                 # ... so today is fetched only after 15:40
   copy_check_points: 30             # same first 30 spot values as the previous saved day = a copy (holiday), rejected
-  max_close_jump_pct: 0.25          # close more than 0.25 % away from the 15:29 spot -> rejected, never used as close
+  max_close_jump_pct: 0.25          # close > 0.25 % from BOTH the 15:29 spot and the 15:00-15:29 average spot
+  #                                   -> rejected, never used as close (genuine max 0.066 %, 30 Nov 2026 0.689 %)
+  close_avg_from: "15:00"           # start of that averaging window
   close_freeze_minutes: 10          # spot identical this many minutes up to 15:29 -> warning note only, close still used
   close_time: "15:30"               # (30 Nov 2026: 25,971.55 at 15:29, close 26,150.55 = +0.69 % -> rejected)
 

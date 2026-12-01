@@ -345,9 +345,11 @@ a message and does nothing.
    HTTP 401 / 403 / 429. Weekends and the NSE holidays in `config/settings.yaml` are skipped (for a holiday
    Upstox silently returns the previous day); if a year has no holiday list it refuses instead of guessing.
    A day is kept only when it is complete (last bucket 15:40), not empty and not a copy of the previous day;
-   otherwise it is tried again on the next run. **The close is checked:** if it jumped more than 0.25 % from
-   the 15:29 spot, the day is marked `CLOSE FLAGGED` and Upstox's closing price is kept only as `api_close`,
-   never as `close` (30 Nov 2026: 25,971.55 at 15:29, then 26,150.55). A spot that stayed the same for 10+
+   otherwise it is tried again on the next run. **The close is checked:** if it is more than 0.25 % away from
+   both the 15:29 spot and the 15:00-15:29 average spot, the day is marked `CLOSE FLAGGED` and Upstox's closing
+   price is kept only as `api_close`, never as `close` (30 Nov 2026: 25,971.55 at 15:29, average 25,964.89,
+   then 26,150.55; on 1,210 genuine days the close was never more than 0.07 % from the nearer of the two).
+   A spot that stayed the same for 10+
    minutes up to 15:29 (Upstox often freezes 15:15-15:29) is only a `close note`: the close is still used.
    Settings: `pcr_oi` in `research/research.yaml`;
    data: tables `pcr_days`, `pcr_minutes`, `oi_days`, `oi_strikes` in `data/research.db`;
@@ -383,8 +385,8 @@ C:\Users\Prince\venvs\nifty-bot\Scripts\python.exe -m research pcr-oi-import scr
   live.
 - `Finished WITH PROBLEMS in: …` names the failed step(s). The messages above it say why (for example an
   expired Upstox token).
-- `CLOSE FLAGGED (never used as close)` in the PCR / OI step names a day whose Upstox close jumped away from
-  the last spot. A `close note (warning only, close still used)` line only says the spot froze before the close.
+- `CLOSE FLAGGED (never used as close)` in the PCR / OI step names a day whose Upstox close is far from both
+  the last spot and the half-hour average spot. A `close note (warning only, close still used)` line only says the spot froze before the close.
   If it also says *the NIFTY daily candle in history carries the same flagged close*, the daily history holds
   the bad value too: check it against your broker's chart before trusting anything built on that day's close.
 - `REJECTED` lines in the PCR / OI step are normal right after the close (Upstox still publishing) or for a

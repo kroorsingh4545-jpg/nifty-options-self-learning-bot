@@ -172,6 +172,44 @@ def test_a_jump_at_the_limit_is_still_used() -> None:
     assert check_close(insights(data), data["spot_closing_price"], S).close == data["spot_closing_price"]
 
 
+def ramp_data(start: float, end: float, close: float) -> dict[str, Any]:
+    """Spot flat at ``start`` until 14:59, a straight line to ``end`` at 15:29, then ``close`` from 15:30."""
+    pts = []
+    for i, m in enumerate(minutes()):
+        if m < "15:00":
+            v = start + (i % 7) * 1.5
+        elif m < "15:30":
+            k = int(m[3:]) + 1
+            v = round(start + (end - start) * k / 30, 2)
+        else:
+            v = close
+        pts.append({"time": m, "pcr": 1.0, "spot_price": v})
+    return {"instrument_key": KEY, "pcr": 1.0, "spot_closing_price": close, "insights": pts}
+
+
+def test_a_close_after_a_rally_into_the_close_is_used() -> None:
+    # 3 Aug 2026 shape: the close is on the last spot, +0.64 % above the 15:00-15:29 average
+    data = ramp_data(24450.0, 24774.30, 24774.30)
+    chk = check_close(insights(data), data["spot_closing_price"], S)
+    assert chk.close == 24774.30 and chk.flags == () and chk.jump == 0.0
+    assert chk.avg_jump is not None and chk.avg_jump > 150
+
+
+def test_a_close_on_the_half_hour_average_is_used() -> None:
+    # 19 Mar 2026 shape: the close is the half-hour average while the last spot is 0.39 % away
+    data = ramp_data(23180.0, 23000.0, 23090.0)
+    chk = check_close(insights(data), data["spot_closing_price"], S)
+    assert chk.close == 23090.0 and chk.flags == () and chk.jump == 90.0
+    assert chk.avg_jump is not None and abs(chk.avg_jump) < 10
+
+
+def test_the_30_november_close_is_far_from_both_references() -> None:
+    data = pcr_data(25960.0, jump=179.0, freeze_from="15:15")
+    chk = check_close(insights(data), data["spot_closing_price"], S)
+    assert chk.close is None and chk.jump == 179.0 and chk.avg_jump is not None and chk.avg_jump > 179.0
+    assert "from the 15:00-15:29 average" in chk.flags[0]
+
+
 def test_a_short_flat_spell_is_not_a_freeze() -> None:
     data = pcr_data(25600.0, freeze_from="15:22")  # 8 identical minutes < 10
     chk = check_close(insights(data), data["spot_closing_price"], S)
