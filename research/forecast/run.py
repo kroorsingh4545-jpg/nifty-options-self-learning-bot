@@ -46,7 +46,8 @@ def run_build(store: ResearchStore, rcfg: ResearchConfig, *, configured_holidays
         return summary
     cal = SessionCalendar.from_sessions(sessions, configured_holidays=configured_holidays)
     flags = flagged_daily_closes(store, nifty, max_diff_pct=fc.max_close_diff_pct,
-                                 last_minute=fc.close_check_last_minute)
+                                 last_minute=fc.close_check_last_minute, window_from=fc.close_check_from,
+                                 min_minutes=fc.close_check_min_minutes)
     summary.warnings += [f"daily close flagged, {f.line()}" for f in flags.values()]
     panel = load_panel(store, nifty, vix, special=cal.special_sessions, step=fc.intraday_step_minutes,
                        min_minutes=fc.min_intraday_minutes, close_flags=flags)

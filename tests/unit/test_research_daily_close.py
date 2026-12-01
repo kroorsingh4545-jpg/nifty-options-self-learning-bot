@@ -1,6 +1,7 @@
-"""Daily-close check: a NIFTY daily close far from the day's last 1-minute close
-is flagged and never used by forecasts or outcomes (synthetic candles; the
-30 Nov 2026 numbers are the test case)."""
+"""Daily-close check: a NIFTY daily close far from BOTH the 15:00-15:29 average
+of the 1-minute closes and the last 1-minute close is flagged and never used by
+forecasts or outcomes (synthetic candles; the 30 Nov 2026 numbers are the test
+case, the 3 Aug and 19 Mar 2026 shapes the genuine ones)."""
 
 from __future__ import annotations
 
@@ -53,17 +54,60 @@ def minutes(day: date, last_close: float, *, until: time = time(15, 29), base: f
     return out
 
 
+def ramp(day: date, a: float, b: float) -> list[Candle]:
+    """Flat at ``a`` until 14:59, then a straight line to ``b`` at 15:29 (a move into the close)."""
+    out = minutes(day, a, until=time(14, 59))
+    t = datetime.combine(day, time(15, 0), tzinfo=IST)
+    px = a
+    for k in range(30):
+        c = a + (b - a) * (k + 1) / 30
+        out.append(Candle(instrument_key=NIFTY, timeframe_minutes=1, start=t, end=t + timedelta(minutes=1),
+                          open=px, high=max(px, c) + 0.5, low=min(px, c) - 0.5, close=c))
+        px, t = c, t + timedelta(minutes=1)
+    return out
+
+
+def flags_of(store: ResearchStore) -> dict[date, object]:
+    return dict(flagged_daily_closes(store, NIFTY, max_diff_pct=FC.max_close_diff_pct,
+                                     last_minute=FC.close_check_last_minute, window_from=FC.close_check_from,
+                                     min_minutes=FC.close_check_min_minutes))
+
+
 def test_the_30_november_close_is_flagged_and_a_normal_close_is_not(store: ResearchStore) -> None:
     store.upsert_daily([daily(date(2026, 11, 27), 25800.0, 25850.0, 25560.0, 25607.2),
                         daily(NOV30, 25700.0, 26160.0, 25690.0, BAD)], at=AT)
     store.upsert_minutes(minutes(date(2026, 11, 27), 25593.85) + minutes(NOV30, LAST_MINUTE), at=AT)
     flags = flagged_daily_closes(store, NIFTY, max_diff_pct=FC.max_close_diff_pct,
-                                 last_minute=FC.close_check_last_minute)
+                                 last_minute=FC.close_check_last_minute, window_from=FC.close_check_from,
+                                 min_minutes=FC.close_check_min_minutes)
     assert list(flags) == [NOV30]  # 27 Nov: 25,607.20 vs 25,593.85 = +0.05 %, a normal closing auction
     f = flags[NOV30]
     assert (f.daily_close, f.minute_close, f.minute_start.time()) == (BAD, LAST_MINUTE, time(15, 29))
-    assert f.diff_pct == pytest.approx(0.689, abs=0.001)
+    assert f.diff_pct == pytest.approx(0.689, abs=0.001) and f.avg_diff_pct == pytest.approx(0.689, abs=0.01)
     assert "26,150.55" in f.line() and "25,971.55" in f.line() and "never used" in f.line()
+
+
+def test_a_close_after_a_move_into_the_close_is_genuine(store: ResearchStore) -> None:
+    # 3 Aug 2026 shape: a rally into the close; the close sits on the last minute, +0.66 % above the average
+    store.upsert_daily([daily(NOV30, 24400.0, 24800.0, 24390.0, 24774.30)], at=AT)
+    store.upsert_minutes(ramp(NOV30, 24450.0, 24774.30), at=AT)
+    assert flags_of(store) == {}
+
+
+def test_a_close_near_the_half_hour_average_is_genuine(store: ResearchStore) -> None:
+    # 19 Mar 2026 shape: the close is the half-hour average while the last minute is far away
+    store.upsert_daily([daily(NOV30, 23200.0, 23250.0, 22950.0, 23090.0)], at=AT)
+    store.upsert_minutes(ramp(NOV30, 23180.0, 23000.0), at=AT)  # average ~23,087, last 23,000 (-0.39 %)
+    assert flags_of(store) == {}
+
+
+def test_a_window_with_too_few_minutes_is_not_checked(store: ResearchStore) -> None:
+    store.upsert_daily([daily(NOV30, 25700.0, 26160.0, 25690.0, BAD)], at=AT)
+    store.upsert_minutes([c for c in minutes(NOV30, LAST_MINUTE) if not time(15, 0) <= c.start.time() < time(15, 10)]
+                         , at=AT)  # 20 of 30 window minutes
+    assert flags_of(store) == {}
+    store.upsert_minutes(minutes(NOV30, LAST_MINUTE), at=AT)
+    assert list(flags_of(store)) == [NOV30]
 
 
 def test_days_without_full_minute_history_are_not_checked(store: ResearchStore) -> None:

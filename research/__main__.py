@@ -253,12 +253,14 @@ def _history(args: argparse.Namespace, cfg: BotConfig, rcfg: ResearchConfig, sto
                                            interval=rcfg.history.minute_interval, now=now_ist)
                 print(s.line())
         if "nifty" in keys:  # the daily close vs the day's last 1-minute close (research store only, no call)
-            flags = flagged_daily_closes(store, names["nifty"], max_diff_pct=rcfg.forecast.max_close_diff_pct,
-                                         last_minute=rcfg.forecast.close_check_last_minute)
+            fc = rcfg.forecast
+            flags = flagged_daily_closes(store, names["nifty"], max_diff_pct=fc.max_close_diff_pct,
+                                         last_minute=fc.close_check_last_minute, window_from=fc.close_check_from,
+                                         min_minutes=fc.close_check_min_minutes)
             for f in flags.values():
                 print(f"DAILY CLOSE FLAGGED {f.line()}")
             if not flags:
-                print("daily close check: every NIFTY daily close agrees with its last 1-minute close")
+                print("daily close check: every NIFTY daily close agrees with its 1-minute history")
         return 0
 
     return asyncio.run(_with_source(cfg, rcfg, work))
