@@ -67,6 +67,8 @@ forecast:
   block_bootstrap: 20               # block length (sessions) for confidence intervals
   live_margin_minutes: 5            # "recorded live" only if made >= 5 min before 09:15 (PC clock drift)
   daily_final_after: "15:40"        # today's daily candle counts as final only after this time (IST)
+  max_close_diff_pct: 0.25          # daily close > 0.25 % from that day's last 1-minute close -> flagged, never used
+  close_check_last_minute: "15:25"  # ... checked only when the last 1-minute candle starts at/after this time
 
 # `shadow`: counterfactual outcome of every recorded signal (decision-engine D2). The trade rules
 # (stops, targets, trailing, strike selection, slippage, square-off) are read from the bot

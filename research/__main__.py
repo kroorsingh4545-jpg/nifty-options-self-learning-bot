@@ -59,6 +59,7 @@ from config.loader import ConfigError, load_config
 from config.settings import BotConfig, EffectiveRateLimits, WindowLimits
 from core.clock import IST, now_ist
 from core.enums import OrderSide, TradingMode
+from research.audit.daily_close import flagged_daily_closes
 from research.audit.data_quality import QualityThresholds, consecutive_clean, day_quality, render_text
 from research.collect.archive import archive_recorded_quotes
 from research.collect.chain import SnapshotResult, capture_contracts, run_chain_schedule, snapshot_chains
@@ -251,6 +252,13 @@ def _history(args: argparse.Namespace, cfg: BotConfig, rcfg: ResearchConfig, sto
                 s = await download_minutes(source, store, names[k], start=rcfg.history.minute_from, end=end,
                                            interval=rcfg.history.minute_interval, now=now_ist)
                 print(s.line())
+        if "nifty" in keys:  # the daily close vs the day's last 1-minute close (research store only, no call)
+            flags = flagged_daily_closes(store, names["nifty"], max_diff_pct=rcfg.forecast.max_close_diff_pct,
+                                         last_minute=rcfg.forecast.close_check_last_minute)
+            for f in flags.values():
+                print(f"DAILY CLOSE FLAGGED {f.line()}")
+            if not flags:
+                print("daily close check: every NIFTY daily close agrees with its last 1-minute close")
         return 0
 
     return asyncio.run(_with_source(cfg, rcfg, work))

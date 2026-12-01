@@ -181,6 +181,7 @@ def build_forecasts(panel: pd.DataFrame, cfg: ForecastSection, calendar: Session
 
     o, h, lo, c, vix = col("o"), col("h"), col("l"), col("c"), col("vix")
     special = list(panel["special"]) + [False] * pad
+    flag = (list(panel["close_flag"]) if "close_flag" in panel else [None] * n_obs) + [None] * pad
     r = log_returns(c)
     rv_var = rolling_mean(r**2, cfg.rv_window)  # at index i: returns up to i
     ewma = ewma_var(r, cfg.ewma_lambda)  # at index i: returns up to i-1 (a forecast for i)
@@ -215,6 +216,8 @@ def build_forecasts(panel: pd.DataFrame, cfg: ForecastSection, calendar: Session
             issues.append(f"no India VIX close for {dates[p]}")
         if special[p]:
             issues.append(f"previous session {dates[p]} was a special session")
+        if flag[p]:
+            issues.append(f"previous close flagged ({flag[p]})")
         live = i >= n_obs and now < live_deadline(t, cfg.live_margin_minutes)
         rows.append({
             "session_date": t.isoformat(), "prev_date": dates[p].isoformat(), "cal_days": cal_days,

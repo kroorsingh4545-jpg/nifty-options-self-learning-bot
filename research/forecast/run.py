@@ -6,6 +6,7 @@ from collections.abc import Iterable
 from dataclasses import dataclass, field
 from datetime import date, datetime
 
+from research.audit.daily_close import flagged_daily_closes
 from research.config import ResearchConfig
 from research.forecast.build import SESSION_CLOSE, build_forecasts, build_outcomes, next_session_after
 from research.forecast.panel import load_panel
@@ -44,8 +45,11 @@ def run_build(store: ResearchStore, rcfg: ResearchConfig, *, configured_holidays
         summary.warnings.append("not enough NIFTY daily history: run `python -m research history` first")
         return summary
     cal = SessionCalendar.from_sessions(sessions, configured_holidays=configured_holidays)
+    flags = flagged_daily_closes(store, nifty, max_diff_pct=fc.max_close_diff_pct,
+                                 last_minute=fc.close_check_last_minute)
+    summary.warnings += [f"daily close flagged, {f.line()}" for f in flags.values()]
     panel = load_panel(store, nifty, vix, special=cal.special_sessions, step=fc.intraday_step_minutes,
-                       min_minutes=fc.min_intraday_minutes)
+                       min_minutes=fc.min_intraday_minutes, close_flags=flags)
     last: date = panel["session_date"].iloc[-1]
     summary.sessions, summary.first, summary.last = len(panel), panel["session_date"].iloc[0], last
     nxt: date | None = next_session_after(cal, last)
