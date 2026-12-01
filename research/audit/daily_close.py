@@ -19,9 +19,11 @@ A daily close more than ``max_close_diff_pct`` away from BOTH is FLAGGED.
 Measured on 1,210 days with 1-minute history (2022-01 .. 2026-11): the
 largest gap to the nearer reference on a genuine day is 0.066 %; 30 Nov 2026
 is 0.689 % (+0.713 % from the average, +0.689 % from 15:29), so 0.25 % leaves
-a clear margin either side. ``history`` prints a flagged day, and the forecast
-panel never uses its close (the last 1-minute close stands in, and every
-forecast built on it says so).
+a clear margin either side. ``history`` prints a flagged day, and no research
+reader of NIFTY daily closes uses its close: the forecast panel, the report's
+current state and ``research.__main__._nifty_daily`` (overnight shares for
+shadow, variants, E1, S1, regime) all go through ``use_minute_closes``, where
+the last 1-minute close stands in (every forecast built on it says so).
 
 A day is checked only when its 1-minute history reaches
 ``close_check_last_minute`` (15:25) with at least ``close_check_min_minutes``
@@ -31,9 +33,13 @@ read of the store: the raw daily candle stays exactly as Upstox sent it.
 
 from __future__ import annotations
 
+from collections.abc import Mapping
 from dataclasses import dataclass
 from datetime import date, datetime, time
 
+import pandas as pd
+
+from research.config import ForecastSection
 from research.store import ResearchStore
 
 
@@ -82,4 +88,35 @@ def flagged_daily_closes(store: ResearchStore, key: str, *, max_diff_pct: float,
     return out
 
 
-__all__ = ["CloseFlag", "flagged_daily_closes"]
+def close_flags(store: ResearchStore, key: str, fc: ForecastSection) -> dict[date, CloseFlag]:
+    """``flagged_daily_closes`` with the ``research.yaml`` forecast thresholds."""
+    return flagged_daily_closes(store, key, max_diff_pct=fc.max_close_diff_pct, last_minute=fc.close_check_last_minute,
+                                window_from=fc.close_check_from, min_minutes=fc.close_check_min_minutes)
+
+
+def use_minute_closes(df: pd.DataFrame, flags: Mapping[date, CloseFlag], *, date_col: str = "session_date",
+                      close_col: str = "c", open_col: str | None = None, high_col: str | None = None,
+                      low_col: str | None = None) -> pd.DataFrame:
+    """A copy of daily bars ``df`` where every flagged day's close is replaced by its last 1-minute close.
+
+    High / low (when given) are widened to keep the bar consistent with the stand-in. ``date_col`` may hold
+    ``date`` objects or ISO strings. Every reader of NIFTY daily closes goes through this, so a flagged close
+    is never used anywhere in research."""
+    out = df.copy()
+    if not flags or out.empty:
+        return out
+    days = out[date_col].map(lambda x: x if isinstance(x, date) else date.fromisoformat(str(x)[:10]))
+    for d, f in flags.items():
+        at = days == d
+        if not at.any():
+            continue
+        out.loc[at, close_col] = f.minute_close
+        bar = [c for c in (open_col, close_col) if c is not None]
+        if high_col is not None:
+            out.loc[at, high_col] = out.loc[at, [high_col, *bar]].max(axis=1)
+        if low_col is not None:
+            out.loc[at, low_col] = out.loc[at, [low_col, *bar]].min(axis=1)
+    return out
+
+
+__all__ = ["CloseFlag", "close_flags", "flagged_daily_closes", "use_minute_closes"]

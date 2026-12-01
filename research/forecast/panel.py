@@ -18,7 +18,7 @@ from datetime import date
 import numpy as np
 import pandas as pd
 
-from research.audit.daily_close import CloseFlag
+from research.audit.daily_close import CloseFlag, use_minute_closes
 from research.store import ResearchStore
 from volatility.realised import intraday_realised_var
 
@@ -50,11 +50,7 @@ def load_panel(store: ResearchStore, nifty_key: str, vix_key: str, *, special: I
     nifty = _daily(store, nifty_key).set_axis(["session_date", "o", "h", "l", "c"], axis=1)
     flags = dict(close_flags or {})
     nifty["close_flag"] = nifty["session_date"].map(lambda d: flags[d].line() if d in flags else None)
-    for d, f in flags.items():  # never use a flagged daily close; keep the bar consistent with the stand-in
-        at = nifty["session_date"] == d
-        nifty.loc[at, "c"] = f.minute_close
-        nifty.loc[at, "h"] = nifty.loc[at, ["h", "o", "c"]].max(axis=1)
-        nifty.loc[at, "l"] = nifty.loc[at, ["l", "o", "c"]].min(axis=1)
+    nifty = use_minute_closes(nifty, flags, open_col="o", high_col="h", low_col="l")
     vix = _daily(store, vix_key)[["session_date", "close"]].set_axis(["session_date", "vix"], axis=1)
     rv = intraday_rv(store, nifty_key, step=step, min_minutes=min_minutes)
     panel = nifty.merge(vix, on="session_date", how="left").merge(rv, on="session_date", how="left")

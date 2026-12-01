@@ -13,8 +13,10 @@ import pytest
 
 from core.clock import IST
 from core.models import Candle
-from research.audit.daily_close import flagged_daily_closes
+from research.__main__ import _nifty_daily
+from research.audit.daily_close import close_flags, flagged_daily_closes
 from research.config import load_research_config
+from research.forecast.analysis import full_report
 from research.forecast.panel import load_panel
 from research.forecast.run import run_build
 from research.store import ResearchStore
@@ -157,6 +159,36 @@ def test_forecasts_and_outcomes_never_use_the_flagged_close(store: ResearchStore
     raw = store.con.execute("SELECT close FROM daily_candles WHERE instrument_key=? AND session_date='2026-11-30'",
                             (NIFTY,)).fetchone()[0]
     assert raw == pytest.approx(bad)  # the raw candle is kept exactly as Upstox sent it
+
+
+def test_the_nifty_daily_reader_never_returns_a_flagged_close(store: ResearchStore) -> None:
+    # research.__main__._nifty_daily feeds the overnight shares of shadow, variants, E1, S1 and the regime context
+    nov27 = date(2026, 11, 27)
+    store.upsert_daily([daily(nov27, 25800.0, 25850.0, 25560.0, 25607.2),
+                        daily(NOV30, 25700.0, 26160.0, 25690.0, BAD)], at=AT)
+    store.upsert_minutes(minutes(nov27, 25593.85) + minutes(NOV30, LAST_MINUTE), at=AT)
+    for fc in (FC, None):  # None: a caller that does not pass the settings gets the same protection
+        d = _nifty_daily(store, NIFTY, fc).set_index("session_date")
+        assert d.loc[NOV30, "c"] == LAST_MINUTE and d.loc[NOV30, "o"] == 25700.0
+        assert d.loc[nov27, "c"] == 25607.2  # a genuine close is untouched
+    raw = store.con.execute("SELECT close FROM daily_candles WHERE instrument_key=? AND session_date=?",
+                            (NIFTY, NOV30.isoformat())).fetchone()[0]
+    assert raw == pytest.approx(BAD)  # the raw candle is kept exactly as Upstox sent it
+
+
+def test_the_report_current_state_never_uses_a_flagged_close(store: ResearchStore) -> None:
+    _fill_store(store, weekdays(date(2023, 1, 2), date(2026, 11, 27)))
+    nov27 = float(store.con.execute("SELECT close FROM daily_candles WHERE instrument_key=? AND "
+                                    "session_date='2026-11-27'", (NIFTY,)).fetchone()[0])
+    store.upsert_daily([daily(NOV30, nov27, max(BAD, nov27) * 1.001, min(LAST_MINUTE, nov27) * 0.999, BAD),
+                        daily(NOV30, 16.0, 16.0, 16.0, 16.0, VIX)], at=AT)
+    store.upsert_minutes(minutes(NOV30, LAST_MINUTE, base=nov27), at=AT)
+    run_build(store, RCFG, configured_holidays=[], now=datetime(2026, 11, 30, 18, 0, tzinfo=IST))
+    flags = close_flags(store, NIFTY, FC)
+    cur = full_report(store, NIFTY, VIX, block=FC.block_bootstrap, close_flags=flags)["current"]
+    assert cur["as_of"] == "2026-11-30" and cur["nifty_close"] == pytest.approx(LAST_MINUTE)
+    unprotected = full_report(store, NIFTY, VIX, block=FC.block_bootstrap)["current"]
+    assert unprotected["nifty_close"] == pytest.approx(BAD)  # the flags are what keeps the bad close out
 
 
 def test_the_committed_research_yaml_holds_the_close_check_settings() -> None:
