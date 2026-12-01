@@ -23,11 +23,13 @@ Rules (``research.yaml`` ``pcr_oi``):
   copy of the previous saved day (same first ``copy_check_points`` spot values;
   for OI the same strike table).
 * The close: Upstox's ``spot_closing_price`` is kept as ``api_close`` but used
-  as ``close`` only when the index neither FROZE before the close (the same spot
-  for ``close_freeze_minutes`` buckets up to 15:29) nor JUMPED at it (more than
-  ``max_close_jump_pct`` from the 15:29 spot). 30 Nov 2026 is the example:
-  frozen at 25,971.55 from 15:15 to 15:29, then 26,150.55 (+0.69 %). The frozen
-  buckets and the flagged close are marked ``spot_suspect``.
+  as ``close`` only when it did not JUMP: more than ``max_close_jump_pct`` away
+  from the last spot before 15:30 rejects it (owner decision 2026-12-01). 30 Nov
+  2026 is the example: 25,971.55 at 15:29, then a close of 26,150.55 (+0.69 %).
+  A FROZEN spot (the same value for ``close_freeze_minutes`` buckets up to 15:29;
+  Upstox does this on many days, e.g. 15:15-15:29) is only a warning note: the
+  close is still used. Frozen buckets, and a rejected close, are marked
+  ``spot_suspect``.
 """
 
 from __future__ import annotations
@@ -55,8 +57,9 @@ class PcrOiRefusedError(RuntimeError):
 @dataclass(frozen=True)
 class CloseCheck:
     api_close: float | None
-    close: float | None  # api_close only when clean
-    flags: tuple[str, ...]
+    close: float | None  # api_close only when not rejected
+    flags: tuple[str, ...]  # why the close is rejected (never used)
+    notes: tuple[str, ...]  # warnings only: the close is still used
     frozen_minutes: int
     jump: float | None
     suspect_minutes: frozenset[str]
@@ -69,6 +72,7 @@ class PcrOiSummary:
     rejected: list[str] = field(default_factory=list)
     errors: list[str] = field(default_factory=list)
     flagged: list[str] = field(default_factory=list)
+    noted: list[str] = field(default_factory=list)
     skipped: list[str] = field(default_factory=list)
     stopped: str | None = None
 
@@ -77,6 +81,7 @@ class PcrOiSummary:
         out += [f"REJECTED: {r}" for r in self.rejected]
         out += [f"ERROR: {e}" for e in self.errors]
         out += [f"CLOSE FLAGGED (never used as close): {f}" for f in self.flagged]
+        out += [f"close note (warning only, close still used): {n}" for n in self.noted]
         out += [f"note: {s}" for s in self.skipped]
         if self.stopped:
             out.append(f"STOPPED: {self.stopped}")
@@ -113,7 +118,7 @@ def oi_rows(data: Mapping[str, Any] | None) -> list[dict[str, Any]]:
 
 
 def check_close(points: Sequence[Mapping[str, Any]], api_close: float | None, s: PcrOiSection) -> CloseCheck:
-    """Flag a close made after the index froze, or a close that jumped away from the last spot."""
+    """Reject a close that jumped away from the last spot; note (only) a spot that froze before the close."""
     close_hhmm = s.close_time.strftime("%H:%M")
     before: list[tuple[str, float]] = []
     for p in points:
@@ -122,6 +127,7 @@ def check_close(points: Sequence[Mapping[str, Any]], api_close: float | None, s:
             before.append((str(p["time"]), v))
     after = [str(p["time"]) for p in points if str(p["time"]) >= close_hhmm]
     flags: list[str] = []
+    notes: list[str] = []
     frozen, jump = 0, None
     suspect: set[str] = set()
     if not before:
@@ -135,7 +141,7 @@ def check_close(points: Sequence[Mapping[str, Any]], api_close: float | None, s:
             run.append(t)
         frozen = len(run)
         if frozen >= s.close_freeze_minutes:
-            flags.append(f"FROZEN {run[-1]}-{last_t} ({frozen} min at {last_v:,.2f})")
+            notes.append(f"FROZEN {run[-1]}-{last_t} ({frozen} min at {last_v:,.2f})")
             suspect.update(run)
         if api_close is not None:
             jump = round(api_close - last_v, 2)
@@ -147,7 +153,7 @@ def check_close(points: Sequence[Mapping[str, Any]], api_close: float | None, s:
     if flags:
         suspect.update(after)
     return CloseCheck(api_close=api_close, close=None if flags else api_close, flags=tuple(flags),
-                      frozen_minutes=frozen, jump=jump, suspect_minutes=frozenset(suspect))
+                      notes=tuple(notes), frozen_minutes=frozen, jump=jump, suspect_minutes=frozenset(suspect))
 
 
 def pcr_reject_reason(data: Mapping[str, Any] | None, previous_spots: Sequence[float], s: PcrOiSection) -> str | None:
@@ -207,12 +213,15 @@ def _save_pcr(store: ResearchStore, day: date, key: str, expiry: date, data: Map
         {"session_date": day.isoformat(), "underlying_key": key, "expiry": expiry.isoformat(),
          "bucket_minutes": s.bucket_interval, "points": len(pts), "first_time": str(pts[0]["time"]),
          "last_time": str(pts[-1]["time"]), "day_pcr": _f(data.get("pcr")), "api_close": chk.api_close,
-         "close": chk.close, "close_flags": "; ".join(chk.flags), "frozen_minutes": chk.frozen_minutes,
+         "close": chk.close, "close_flags": "; ".join(chk.flags), "close_notes": "; ".join(chk.notes),
+         "frozen_minutes": chk.frozen_minutes,
          "close_jump": chk.jump, "source": source, "fetched_at": fetched_at},
         [{"minute": str(p["time"]), "pcr": _f(p.get("pcr")), "spot": _f(p.get("spot_price")),
           "spot_suspect": str(p["time"]) in chk.suspect_minutes} for p in pts])
     summary.saved.append(f"pcr {day} (exp {expiry}): {len(pts)} buckets {pts[0]['time']}-{pts[-1]['time']}, "
                          f"close {chk.close if chk.close is not None else 'NOT USED'}")
+    if chk.notes:
+        summary.noted.append(f"{day}: {'; '.join(chk.notes)}")
     if chk.flags:
         summary.flagged.append(f"{day}: Upstox close {chk.api_close}: {'; '.join(chk.flags)}")
         candle = store.daily_close(key, day)

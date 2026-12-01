@@ -82,10 +82,10 @@ class PcrOiSection(_Frozen):
     complete_at: time = time(15, 40)  # a PCR day is complete only when its last bucket is this time ...
     ready_at: time = time(15, 40)  # ... so today is fetched only from this time on
     copy_check_points: int = Field(default=30, ge=5, le=120)  # same first N spot values as the previous day = copy
-    # The close (spot_closing_price) is never used when the index froze or jumped at the close
-    # (30 Nov 2026: frozen at 25,971.55 15:15-15:29, then one print of 26,150.55).
-    close_freeze_minutes: int = Field(default=10, ge=2, le=60)  # identical spot this many minutes up to 15:29
+    # The close (spot_closing_price) is never used when it jumped away from the last spot before 15:30
+    # (30 Nov 2026: 25,971.55 at 15:29, then one print of 26,150.55). A frozen spot is a warning note only.
     max_close_jump_pct: float = Field(default=0.25, gt=0.0, le=5.0)  # |close - 15:29 spot| / 15:29 spot, in %
+    close_freeze_minutes: int = Field(default=10, ge=2, le=60)  # identical spot this long up to 15:29: note only
     close_time: time = time(15, 30)  # the first bucket at or after this time carries the closing price
 
     @model_validator(mode="after")

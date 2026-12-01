@@ -579,7 +579,7 @@ class ResearchStore:
                      at: datetime | None = None) -> None:
         """One complete PCR day and its buckets, replacing any earlier copy of that day."""
         cols = ("session_date", "underlying_key", "expiry", "bucket_minutes", "points", "first_time", "last_time",
-                "day_pcr", "api_close", "close", "close_flags", "frozen_minutes", "close_jump", "source",
+                "day_pcr", "api_close", "close", "close_flags", "close_notes", "frozen_minutes", "close_jump", "source",
                 "fetched_at")
         d = str(day["session_date"])
         with self.con:

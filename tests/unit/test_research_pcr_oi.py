@@ -130,38 +130,52 @@ SHORT = PcrOiSection(lookback_days=3)  # 28 Nov .. 1 Dec: sessions 30 Nov and 1 
 
 
 # --------------------------------------------------------------------------- #
-# The close: frozen or jumped -> never used
+# The close: a jump of more than 0.25 % -> never used; a freeze -> warning note only
 # --------------------------------------------------------------------------- #
 
 
-def test_the_30_november_close_is_flagged_and_never_used() -> None:
+def test_the_30_november_close_is_rejected_for_its_jump() -> None:
     data = pcr_data(25960.0, jump=179.0, freeze_from="15:15")
     chk = check_close(insights(data), data["spot_closing_price"], S)
     assert chk.close is None and chk.api_close == data["spot_closing_price"]
     assert chk.frozen_minutes == 15 and chk.jump == 179.0
-    assert any(f.startswith("FROZEN 15:15-15:29 (15 min") for f in chk.flags)
-    assert any(f.startswith("JUMP +179.00") for f in chk.flags)
+    assert len(chk.flags) == 1 and chk.flags[0].startswith("JUMP +179.00 (+0.69 %)")
+    assert len(chk.notes) == 1 and chk.notes[0].startswith("FROZEN 15:15-15:29 (15 min")
     assert {"15:15", "15:29", "15:30", "15:40"} <= chk.suspect_minutes and "15:14" not in chk.suspect_minutes
 
 
 def test_a_normal_close_is_used() -> None:
     data = pcr_data(25300.0, jump=13.35)  # 0.05 %: the close is a 30-minute average, small moves are normal
     chk = check_close(insights(data), data["spot_closing_price"], S)
-    assert chk.flags == () and chk.close == data["spot_closing_price"] and not chk.suspect_minutes
+    assert chk.flags == () == chk.notes and chk.close == data["spot_closing_price"] and not chk.suspect_minutes
 
 
-def test_a_freeze_alone_or_a_jump_alone_is_enough_to_flag() -> None:
-    frozen = pcr_data(25600.0, jump=5.0, freeze_from="15:15")
-    assert check_close(insights(frozen), frozen["spot_closing_price"], S).close is None
+def test_a_frozen_spell_alone_is_only_a_note_and_the_close_is_used() -> None:
+    # 23 / 25 / 27 Nov 2026: Upstox's spot sat still 15:15-15:29, the close moved 13-28 points (normal)
+    for jump in (-16.75, 28.0, 13.35):
+        data = pcr_data(25600.0, jump=jump, freeze_from="15:15")
+        chk = check_close(insights(data), data["spot_closing_price"], S)
+        assert chk.flags == () and chk.close == data["spot_closing_price"], jump
+        assert chk.notes[0].startswith("FROZEN 15:15-15:29 (15 min")
+        assert chk.suspect_minutes == {f"15:{m}" for m in range(15, 30)}  # the stale buckets, not the close
+
+
+def test_a_jump_alone_rejects_the_close() -> None:
     jumped = pcr_data(25600.0, jump=-90.0)  # -0.35 %
     chk = check_close(insights(jumped), jumped["spot_closing_price"], S)
-    assert chk.close is None and chk.frozen_minutes == 1 and chk.flags[0].startswith("JUMP -90.00")
+    assert chk.close is None and chk.frozen_minutes == 1 and chk.notes == ()
+    assert chk.flags == (chk.flags[0],) and chk.flags[0].startswith("JUMP -90.00 (-0.35 %)")
+
+
+def test_a_jump_at_the_limit_is_still_used() -> None:
+    data = pcr_data(25600.0, jump=60.0)  # +0.23 % <= 0.25 %
+    assert check_close(insights(data), data["spot_closing_price"], S).close == data["spot_closing_price"]
 
 
 def test_a_short_flat_spell_is_not_a_freeze() -> None:
     data = pcr_data(25600.0, freeze_from="15:22")  # 8 identical minutes < 10
     chk = check_close(insights(data), data["spot_closing_price"], S)
-    assert chk.frozen_minutes == 8 and chk.close is not None
+    assert chk.frozen_minutes == 8 and chk.close is not None and chk.notes == ()
 
 
 # --------------------------------------------------------------------------- #
@@ -207,7 +221,7 @@ async def test_no_known_expiry_refuses_instead_of_guessing(tmp_path: Path) -> No
 
 async def test_complete_days_are_saved_with_their_nearest_expiry_and_spaced_calls(store: ResearchStore) -> None:
     src = FakeAnalytics(pcr={date(2026, 11, 30): pcr_data(25960.0, jump=179.0, freeze_from="15:15"),
-                             date(2026, 12, 1): pcr_data(26050.0)},
+                             date(2026, 12, 1): pcr_data(26050.0, jump=20.0, freeze_from="15:15")},
                         oi={date(2026, 11, 30): oi_data(1), date(2026, 12, 1): oi_data(2)})
     ft = FakeTime()
     res = await run(store, src, s=SHORT, clock=ft)
@@ -216,13 +230,21 @@ async def test_complete_days_are_saved_with_their_nearest_expiry_and_spaced_call
     assert ft.sleeps == [pytest.approx(1.2)] * 3
     bad = store.pcr_day(date(2026, 11, 30))
     assert bad is not None and bad["close"] is None and bad["api_close"] == pytest.approx(26150.0, abs=20)
-    assert "FROZEN" in bad["close_flags"] and "JUMP" in bad["close_flags"] and bad["source"] == "API"
-    good = store.pcr_day(date(2026, 12, 1))
-    assert good is not None and good["close"] == good["api_close"] and good["close_flags"] == ""
-    suspect = store.con.execute("SELECT COUNT(*) FROM pcr_minutes WHERE session_date='2026-11-30'"
-                                " AND spot_suspect=1").fetchone()[0]
-    assert suspect == 15 + 11  # 15:15-15:29 frozen, 15:30-15:40 the flagged close
-    assert any("2026-11-30" in f for f in res.flagged)
+    assert bad["close_flags"].startswith("JUMP +179.00") and "FROZEN" not in bad["close_flags"]
+    assert bad["close_notes"].startswith("FROZEN 15:15-15:29") and bad["source"] == "API"
+    frozen_only = store.pcr_day(date(2026, 12, 1))  # frozen 15:15-15:29 but a normal close: used, with a note
+    assert frozen_only is not None and frozen_only["close"] == frozen_only["api_close"]
+    assert frozen_only["close_flags"] == "" and frozen_only["close_notes"].startswith("FROZEN 15:15-15:29")
+
+    def suspect(day: str) -> int:
+        return int(store.con.execute("SELECT COUNT(*) FROM pcr_minutes WHERE session_date=? AND spot_suspect=1",
+                                     (day,)).fetchone()[0])
+
+    assert suspect("2026-11-30") == 15 + 11  # 15:15-15:29 frozen, 15:30-15:40 the rejected close
+    assert suspect("2026-12-01") == 15  # only the stale buckets; the close is fine
+    assert len(res.flagged) == 1 and "2026-11-30" in res.flagged[0]
+    assert [n[:10] for n in res.noted] == ["2026-11-30", "2026-12-01"]
+    assert any(line.startswith("close note (warning only, close still used): 2026-12-01") for line in res.lines())
     assert store.count("oi_strikes") == 20
     again = await run(store, src, s=SHORT)
     assert again.calls == 0 and "already saved" in again.skipped[0]
@@ -302,7 +324,7 @@ def _reply(path: Path, kind: str, day: date, expiry: str, data: dict[str, Any], 
 def test_import_applies_the_same_checks_and_is_safe_to_run_again(tmp_path: Path, store: ResearchStore) -> None:
     raw = tmp_path / "history" / "raw"
     raw.mkdir(parents=True)
-    nov27 = pcr_data(25600.0, jump=13.35)
+    nov27 = pcr_data(25600.0, jump=13.35, freeze_from="15:15")  # like the real 27 Nov: frozen, normal close
     _reply(raw / "pcr_1m_2026-11-27.json", "pcr", date(2026, 11, 27), "2026-12-01", nov27)
     _reply(raw / "oi_2026-11-27.json", "oi", date(2026, 11, 27), "2026-12-01", oi_data(1))
     _reply(raw / "pcr_1m_2026-11-30.json", "pcr", date(2026, 11, 30), "2026-12-01",
@@ -315,6 +337,7 @@ def test_import_applies_the_same_checks_and_is_safe_to_run_again(tmp_path: Path,
     assert any("not a trading day" in r for r in res.rejected) and any("not a usable" in r for r in res.rejected)
     kept = store.pcr_day(date(2026, 11, 27))
     assert kept is not None and kept["close"] == nov27["spot_closing_price"] and kept["close_flags"] == ""
+    assert kept["close_notes"].startswith("FROZEN")
     nov30 = store.pcr_day(date(2026, 11, 30))
     assert nov30 is not None and nov30["close"] is None and nov30["source"] == "IMPORT"
     again = import_saved(store, tmp_path / "history", KEY, S, is_trading_day=is_trading_day)
@@ -354,7 +377,7 @@ def test_the_schema_refuses_a_close_on_a_flagged_day(store: ResearchStore) -> No
 
     day = {"session_date": "2026-11-30", "underlying_key": KEY, "expiry": "2026-12-01", "bucket_minutes": 1,
            "points": 1, "first_time": "09:15", "last_time": "15:40", "day_pcr": 1.0, "api_close": 26150.55,
-           "close": 26150.55, "close_flags": "JUMP", "frozen_minutes": 15, "close_jump": 179.0,
+           "close": 26150.55, "close_flags": "JUMP", "close_notes": "", "frozen_minutes": 15, "close_jump": 179.0,
            "source": "API", "fetched_at": None}
     with pytest.raises(sqlite3.IntegrityError):
         store.save_pcr_day(day, [])

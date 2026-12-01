@@ -476,8 +476,9 @@ CREATE TABLE IF NOT EXISTS pcr_days (
     last_time        TEXT NOT NULL,
     day_pcr          REAL,
     api_close        REAL,              -- spot_closing_price exactly as Upstox returned it
-    close            REAL,              -- api_close ONLY when it passed the close checks; NULL = never use it
-    close_flags      TEXT NOT NULL,     -- '' = clean; e.g. 'FROZEN 15:15-15:29 (15 min); JUMP +179.00 (+0.69 %)'
+    close            REAL,              -- api_close ONLY when it was not rejected; NULL = never use it
+    close_flags      TEXT NOT NULL,     -- why the close is rejected; '' = used. e.g. 'JUMP +179.00 (+0.69 %) ...'
+    close_notes      TEXT NOT NULL,     -- warnings only, the close is still used: e.g. 'FROZEN 15:15-15:29 (15 min ...)'
     frozen_minutes   INTEGER NOT NULL,  -- identical spot values in a row up to the last bucket before 15:30
     close_jump       REAL,              -- api_close - the last spot before 15:30, in index points
     source           TEXT NOT NULL CHECK (source IN ('API','IMPORT')),
