@@ -46,6 +46,20 @@ data_quality:
   edge_tolerance_seconds: 120       # the index must be recorded within 2 minutes of the open and the close
   clean_sessions_required: 10       # D1 exit: this many clean sessions in a row
 
+# `pcr-oi` (daily-research step 2): Upstox 1-minute PCR + spot and end-of-day OI per strike of the
+# nearest NIFTY expiry, for every trading day in the last lookback_days not yet saved. Review data only.
+pcr_oi:
+  lookback_days: 14                 # Upstox keeps about two weeks
+  max_calls: 12                     # per run (2 per day); stops at the first HTTP 401 / 403 / 429
+  min_gap_seconds: 1.2              # between two calls
+  bucket_interval: 1                # PCR bucket, minutes
+  complete_at: "15:40"              # a PCR day is kept only when its last bucket is 15:40 ...
+  ready_at: "15:40"                 # ... so today is fetched only after 15:40
+  copy_check_points: 30             # same first 30 spot values as the previous saved day = a copy (holiday), rejected
+  close_freeze_minutes: 10          # spot identical for this many minutes up to 15:29 -> close flagged, never used
+  max_close_jump_pct: 0.25          # close more than 0.25 % away from the 15:29 spot -> flagged, never used
+  close_time: "15:30"               # (30 Nov 2026: frozen 15:15-15:29 at 25,971.55, close 26,150.55 = +0.69 %)
+
 smoke:
   iv_check_rate: 0.065              # risk-free rate used ONLY to infer the chain's IV unit
 

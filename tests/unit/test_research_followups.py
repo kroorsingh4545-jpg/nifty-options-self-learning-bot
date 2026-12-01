@@ -142,8 +142,8 @@ def test_expiry_rules_cite_the_confirming_circular() -> None:
 # --------------------------------------------------------------------------- #
 def test_daily_research_script_runs_only_research_commands() -> None:
     text = SCRIPT.read_bytes().decode("utf-8")
-    steps = ["-m research history --to today", "-m research summarize-quotes", "-m research chain-snapshot",
-             "-m research forecast", "-m research report"]
+    steps = ["-m research history --to today", "-m research pcr-oi", "-m research summarize-quotes",
+             "-m research chain-snapshot", "-m research forecast", "-m research report"]
     positions = [text.index(s) for s in steps]
     assert positions == sorted(positions)  # snapshot before forecast: tomorrow's forecast can use its ATM IV
     lowered = text.lower()

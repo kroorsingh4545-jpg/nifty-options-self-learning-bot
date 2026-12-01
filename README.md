@@ -339,23 +339,42 @@ a message and does nothing.
 
 1. `history --to today` refreshes the NIFTY and India VIX candles (a few Upstox calls; already-complete ranges
    are skipped);
-2. `summarize-quotes` copies the bot's recorded option quotes into one-minute bars (no Upstox call; the trading
+2. `pcr-oi` saves Upstox's **1-minute PCR** (with the spot) and the **end-of-day OI per strike** of the nearest
+   NIFTY expiry, for every trading day of the last 14 calendar days not saved yet (Upstox keeps about two weeks,
+   so a missed evening is caught up). At most 12 calls, 1.2 s apart, never retried; it stops at the first
+   HTTP 401 / 403 / 429. Weekends and the NSE holidays in `config/settings.yaml` are skipped (for a holiday
+   Upstox silently returns the previous day); if a year has no holiday list it refuses instead of guessing.
+   A day is kept only when it is complete (last bucket 15:40), not empty and not a copy of the previous day;
+   otherwise it is tried again on the next run. **The close is checked:** if the index froze before the close
+   (the same spot for 10+ minutes up to 15:29) or the close jumped more than 0.25 % from the 15:29 spot, the
+   day is marked `CLOSE FLAGGED` and Upstox's closing price is kept only as `api_close`, never as `close`
+   (30 Nov 2026: frozen at 25,971.55 from 15:15, then 26,150.55). Settings: `pcr_oi` in `research/research.yaml`;
+   data: tables `pcr_days`, `pcr_minutes`, `oi_days`, `oi_strikes` in `data/research.db`;
+3. `summarize-quotes` copies the bot's recorded option quotes into one-minute bars (no Upstox call; the trading
    database is opened read-only);
-3. `archive-quotes` copies the bot's **raw 5-second** option and market quotes into the research database before
+4. `archive-quotes` copies the bot's **raw 5-second** option and market quotes into the research database before
    the bot's 30-day purge (no Upstox call; read-only);
-4. `data-quality` audits what the bot recorded today and saves it to `logs\research\data-quality-YYYY-MM-DD.txt`
+5. `data-quality` audits what the bot recorded today and saves it to `logs\research\data-quality-YYYY-MM-DD.txt`
    (see *Data quality* in `docs/research.md`);
-5. `chain-snapshot` saves an option-chain snapshot of the nearest expiries plus the next monthly (a few calls);
-6. `shadow` simulates every recorded strategy signal on the recorded quotes and saves the counterfactual outcomes
+6. `chain-snapshot` saves an option-chain snapshot of the nearest expiries plus the next monthly (a few calls);
+7. `shadow` simulates every recorded strategy signal on the recorded quotes and saves the counterfactual outcomes
    with their volatility evidence (IV, Greeks, decay and costs vs the expected move), the regime and
    Momentum Pulse at each signal, and the shadow decision engine's verdict (never used for trading)
    to `logs\research\shadow-YYYY-MM-DD.txt` (see *Shadow mode* in `docs/research.md`; no Upstox call);
-7. `variants` runs the pre-registered forward shadow variants (A: our ORB entries with the ORB-study exit;
+8. `variants` runs the pre-registered forward shadow variants (A: our ORB entries with the ORB-study exit;
    B: 30-minute retest, long ATM) on the recorded quotes and prints them per session next to the current ORB,
    saved to `logs\research\variants-YYYY-MM-DD.txt` (`docs/shadow-variants-preregistration.md`; no Upstox call);
-8. `forecast` adds today's outcome and **tomorrow's forecast**, made before the open so it is recorded live and
+9. `forecast` adds today's outcome and **tomorrow's forecast**, made before the open so it is recorded live and
    can never be changed later;
-9. `report` saves the full report to `logs\research\report-YYYY-MM-DD.md`.
+10. `report` saves the full report to `logs\research\report-YYYY-MM-DD.md`.
+
+**One-off import of the PCR / OI already saved by hand** (the ten days 16-30 Nov 2026 in
+`scratch\analytics-check\history`). No Upstox call; the same checks as step 2; days already saved are left
+alone, so running it twice is harmless. Run it once, after the bot has stopped:
+
+```
+C:\Users\Prince\venvs\nifty-bot\Scripts\python.exe -m research pcr-oi-import scratch\analytics-check\history
+```
 
 **Reading the result.** The window stays open at the end:
 
@@ -363,6 +382,11 @@ a message and does nothing.
   live.
 - `Finished WITH PROBLEMS in: …` names the failed step(s). The messages above it say why (for example an
   expired Upstox token).
+- `CLOSE FLAGGED (never used as close)` in the PCR / OI step names a day whose Upstox close froze or jumped.
+  If it also says *the NIFTY daily candle in history carries the same flagged close*, the daily history holds
+  the bad value too: check it against your broker's chart before trusting anything built on that day's close.
+- `REJECTED` lines in the PCR / OI step are normal right after the close (Upstox still publishing) or for a
+  day Upstox no longer keeps; the day is tried again on the next run.
 - If the forecast step says *today's NIFTY daily candle is not in the history yet*, Upstox had not published
   today's candle when you ran it. Double-click again later in the evening, or before 08:30 the next morning;
   a forecast made by 09:10 still counts as live.

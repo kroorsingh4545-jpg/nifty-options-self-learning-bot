@@ -9,13 +9,15 @@ Commands::
     contracts          save the current NIFTY option contract list (strike/expiry per key)
     chain-snapshot     save option-chain snapshots of the nearest expiries (+ next monthly)
     chain-schedule     take chain snapshots at the research.yaml chain.schedule times today, then exit
+    pcr-oi             Upstox 1-minute PCR + end-of-day OI per strike, last 14 days not yet saved (max 12 calls)
+    pcr-oi-import DIR  one-off: import saved Upstox PCR / OI replies (pcr_1m_<date>.json, oi_<date>.json); no call
 
 Every command that calls Upstox is refused on weekdays inside
 ``history.blocked_window`` (08:30-15:40 IST), so research never competes
 with a running PAPER session for the rate limit. ``contracts`` and
 ``chain-snapshot`` (a few calls each) may opt in with ``--during-session``;
 so may ``chain-schedule`` (about 5 calls per scheduled time);
-``history`` and ``smoke`` never can.
+``history``, ``pcr-oi`` and ``smoke`` never can.
     summarize-quotes   copy the bot's recorded option quotes into 1-minute bars (trading.db read-only)
     archive-quotes     copy the bot's raw 5-second option and market quotes (trading.db read-only)
     data-quality       data-quality audit of recorded sessions (trading.db read-only); JSON also stored
@@ -44,9 +46,11 @@ import asyncio
 import json
 import sqlite3
 import sys
+import time as clock
 from collections.abc import Awaitable, Callable, Sequence
 from dataclasses import replace
 from datetime import date, datetime, time, timedelta
+from pathlib import Path
 from typing import Any
 
 import pandas as pd
@@ -63,6 +67,7 @@ from research.audit.data_quality import QualityThresholds, consecutive_clean, da
 from research.collect.archive import archive_recorded_quotes
 from research.collect.chain import SnapshotResult, capture_contracts, run_chain_schedule, snapshot_chains
 from research.collect.history import BulkDownloadBlockedError, download_daily, download_minutes, ensure_outside_window
+from research.collect.pcr_oi import PcrOiRefusedError, PcrOiSummary, download_pcr_oi, import_saved
 from research.collect.quotes import summarize_recorded_quotes
 from research.config import BlockedWindow, ResearchConfig, load_research_config
 from research.decision.bias import VarianceBias
@@ -107,7 +112,7 @@ from research.shadow.variants import VariantInputs, variant_a, variant_b
 from research.shadow.variants import render_text as render_variants
 from research.shadow.variants import report as variants_report
 from research.smoke import run_smoke
-from research.sources import ReadOnlySource
+from research.sources import ReadOnlyAnalyticsSource, ReadOnlySource
 from research.store import ResearchStore
 from research.trading_readonly import (
     TradingDbUnavailableError,
@@ -122,7 +127,7 @@ from research.trading_readonly import (
     signal_rows,
 )
 
-NETWORK_COMMANDS = frozenset({"smoke", "history", "contracts", "chain-snapshot", "chain-schedule"})
+NETWORK_COMMANDS = frozenset({"smoke", "history", "pcr-oi", "contracts", "chain-snapshot", "chain-schedule"})
 SESSION_ALLOWED_COMMANDS = frozenset({"contracts", "chain-snapshot", "chain-schedule"})
 
 
@@ -152,8 +157,8 @@ def research_limits(cfg: BotConfig, share: float) -> EffectiveRateLimits:
     return EffectiveRateLimits(order_api=scale(eff.order_api), standard_api=scale(eff.standard_api))
 
 
-async def _with_source(cfg: BotConfig, rcfg: ResearchConfig,
-                       work: Callable[[ReadOnlySource], Awaitable[int]]) -> int:
+async def _with_rest(cfg: BotConfig, rcfg: ResearchConfig,
+                     work: Callable[[UpstoxRestClient], Awaitable[int]]) -> int:
     if not cfg.env.upstox_credentials_present:
         print("UPSTOX_ACCESS_TOKEN is not configured (set it in .env); nothing was called.")
         return 2
@@ -161,9 +166,14 @@ async def _with_source(cfg: BotConfig, rcfg: ResearchConfig,
                                 queue_timeout=rcfg.queue_timeout_seconds)
     rest = UpstoxRestClient.from_config(cfg, limiter)
     try:
-        return await work(ReadOnlySource(rest))
+        return await work(rest)
     finally:
         await rest.aclose()
+
+
+async def _with_source(cfg: BotConfig, rcfg: ResearchConfig,
+                       work: Callable[[ReadOnlySource], Awaitable[int]]) -> int:
+    return await _with_rest(cfg, rcfg, lambda rest: work(ReadOnlySource(rest)))
 
 
 def _to_date(value: str) -> date:
@@ -181,6 +191,9 @@ def _parser() -> argparse.ArgumentParser:
     h.add_argument("--keys", default="nifty,vix", help="comma list of: nifty, vix")
     h.add_argument("--to", type=_to_date, default=None,
                    help="last date: YYYY-MM-DD or 'today' (default: yesterday)")
+    sub.add_parser("pcr-oi")
+    imp = sub.add_parser("pcr-oi-import")
+    imp.add_argument("dir", help="folder with pcr_1m_<date>.json / oi_<date>.json (or its raw/ subfolder)")
     for name in sorted(SESSION_ALLOWED_COMMANDS):
         sub.add_parser(name).add_argument("--during-session", action="store_true",
                                           help="allow during the weekday session window (a few calls)")
@@ -220,7 +233,8 @@ def _parser() -> argparse.ArgumentParser:
 
 def _status(store: ResearchStore) -> int:
     for table in ("daily_candles", "minute_candles", "contracts", "chain_snapshots", "chain_snapshot_rows",
-                  "quote_minute_bars", "quote_archive", "archive_log", "fetch_log", "observations"):
+                  "quote_minute_bars", "quote_archive", "archive_log", "fetch_log", "observations",
+                  "pcr_days", "pcr_minutes", "oi_days", "oi_strikes"):
         print(f"{table:22s} {store.count(table):>10,}")
     for r in store.con.execute("SELECT instrument_key, unit, interval, COUNT(*) n, SUM(rows) rows,"
                                " SUM(status='ERROR') errors, MAX(fetched_at) last FROM fetch_log"
@@ -254,6 +268,38 @@ def _history(args: argparse.Namespace, cfg: BotConfig, rcfg: ResearchConfig, sto
         return 0
 
     return asyncio.run(_with_source(cfg, rcfg, work))
+
+
+def _print_pcr_oi(summary: PcrOiSummary) -> int:
+    for line in summary.lines():
+        print(line)
+    return 0 if summary.ok else 1
+
+
+def _pcr_oi(cfg: BotConfig, rcfg: ResearchConfig, store: ResearchStore) -> int:
+    session = cfg.settings.market_session
+
+    async def work(rest: UpstoxRestClient) -> int:
+        try:
+            summary = await download_pcr_oi(
+                ReadOnlyAnalyticsSource(rest), store, rcfg.instruments.nifty_index_key, rcfg.pcr_oi, now=now_ist(),
+                is_trading_day=session.is_trading_day, holidays_known=session.holidays_known_for,
+                sleep=asyncio.sleep, monotonic=clock.monotonic)
+        except PcrOiRefusedError as exc:
+            print(f"REFUSED: {exc}")
+            return 2
+        return _print_pcr_oi(summary)
+
+    return asyncio.run(_with_rest(cfg, rcfg, work))
+
+
+def _pcr_oi_import(args: argparse.Namespace, cfg: BotConfig, rcfg: ResearchConfig, store: ResearchStore) -> int:
+    folder = Path(args.dir)
+    if not folder.is_dir():
+        print(f"not a folder: {folder}")
+        return 2
+    return _print_pcr_oi(import_saved(store, folder, rcfg.instruments.nifty_index_key, rcfg.pcr_oi,
+                                      is_trading_day=cfg.settings.market_session.is_trading_day))
 
 
 def _calendar(args: argparse.Namespace, cfg: BotConfig, rcfg: ResearchConfig, store: ResearchStore) -> int:
@@ -808,6 +854,10 @@ def _dispatch(args: argparse.Namespace, cfg: BotConfig, rcfg: ResearchConfig, st
         return _history(args, cfg, rcfg, store)
     if cmd == "calendar":
         return _calendar(args, cfg, rcfg, store)
+    if cmd == "pcr-oi":
+        return _pcr_oi(cfg, rcfg, store)
+    if cmd == "pcr-oi-import":
+        return _pcr_oi_import(args, cfg, rcfg, store)
     if cmd == "intraday-vol":
         return _intraday_vol(args, rcfg, store)
     if cmd == "regime-validate":

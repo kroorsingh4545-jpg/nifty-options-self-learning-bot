@@ -72,6 +72,29 @@ class DataQualitySection(_Frozen):
     clean_sessions_required: int = Field(default=10, ge=1, le=60)  # D1 exit criterion
 
 
+class PcrOiSection(_Frozen):
+    """`pcr-oi`: daily download of Upstox's 1-minute PCR and end-of-day OI per strike (review data only)."""
+
+    lookback_days: int = Field(default=14, ge=1, le=14)  # Upstox keeps about two weeks
+    max_calls: int = Field(default=12, ge=1, le=30)  # per run (2 per day)
+    min_gap_seconds: float = Field(default=1.2, ge=1.0, le=10.0)  # between two calls
+    bucket_interval: int = Field(default=1, ge=1, le=60)  # PCR bucket, minutes
+    complete_at: time = time(15, 40)  # a PCR day is complete only when its last bucket is this time ...
+    ready_at: time = time(15, 40)  # ... so today is fetched only from this time on
+    copy_check_points: int = Field(default=30, ge=5, le=120)  # same first N spot values as the previous day = copy
+    # The close (spot_closing_price) is never used when the index froze or jumped at the close
+    # (30 Nov 2026: frozen at 25,971.55 15:15-15:29, then one print of 26,150.55).
+    close_freeze_minutes: int = Field(default=10, ge=2, le=60)  # identical spot this many minutes up to 15:29
+    max_close_jump_pct: float = Field(default=0.25, gt=0.0, le=5.0)  # |close - 15:29 spot| / 15:29 spot, in %
+    close_time: time = time(15, 30)  # the first bucket at or after this time carries the closing price
+
+    @model_validator(mode="after")
+    def _times(self) -> PcrOiSection:
+        if not self.close_time < self.complete_at <= self.ready_at:
+            raise ValueError("pcr_oi needs close_time < complete_at <= ready_at")
+        return self
+
+
 class SmokeSection(_Frozen):
     iv_check_rate: float = Field(default=0.065, ge=0.0, le=0.2)
 
@@ -189,6 +212,7 @@ class ResearchConfig(_Frozen):
     smoke: SmokeSection = SmokeSection()
     forecast: ForecastSection = ForecastSection()
     data_quality: DataQualitySection = DataQualitySection()
+    pcr_oi: PcrOiSection = PcrOiSection()
     shadow: ShadowSection = ShadowSection()
     volatility: VolatilityEvidenceSection = VolatilityEvidenceSection()
     regime: RegimeSection = RegimeSection()

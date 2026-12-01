@@ -17,8 +17,9 @@ from core.clock import IST as IST_TZ
 from core.clock import now_ist
 from core.models import Candle, Instrument
 
-SCHEMA_VERSION = 8  # v3: quote_archive, archive_log (D1); v4: shadow_outcomes (D2); v5: shadow_evidence (D3);
-#                    v6: shadow_regime (D4); v7: shadow_decisions (D7); v8: shadow_variants (sv.v1)
+SCHEMA_VERSION = 9  # v3: quote_archive, archive_log (D1); v4: shadow_outcomes (D2); v5: shadow_evidence (D3);
+#                    v6: shadow_regime (D4); v7: shadow_decisions (D7); v8: shadow_variants (sv.v1);
+#                    v9: pcr_days, pcr_minutes, oi_days, oi_strikes (daily `pcr-oi`)
 
 VARIANT_COLUMNS = (
     "variant", "variant_version", "signal_id", "day", "generated_at", "option_type", "before_registration",
@@ -315,7 +316,7 @@ class ResearchStore:
         if table not in {"daily_candles", "minute_candles", "contracts", "chain_snapshots", "chain_snapshot_rows",
                          "quote_minute_bars", "fetch_log", "observations", "vol_forecasts", "vol_outcomes",
                          "reports", "quote_archive", "archive_log", "shadow_outcomes", "shadow_evidence",
-                         "shadow_regime", "shadow_decisions"}:
+                         "shadow_regime", "shadow_decisions", "pcr_days", "pcr_minutes", "oi_days", "oi_strikes"}:
             raise ValueError(table)
         return int(self.con.execute(f"SELECT COUNT(*) FROM {table}").fetchone()[0])  # noqa: S608 - whitelisted
 
@@ -570,6 +571,73 @@ class ResearchStore:
         with self.con:
             self.con.executemany(sql, [tuple(r[c] for c in cols) for r in rows])
         return len(rows)
+
+    # ------------------------------------------------------------------ #
+    # Upstox market analytics (v9): 1-minute PCR + spot, end-of-day OI per strike
+    # ------------------------------------------------------------------ #
+    def save_pcr_day(self, day: Mapping[str, Any], minutes: Sequence[Mapping[str, Any]], *,
+                     at: datetime | None = None) -> None:
+        """One complete PCR day and its buckets, replacing any earlier copy of that day."""
+        cols = ("session_date", "underlying_key", "expiry", "bucket_minutes", "points", "first_time", "last_time",
+                "day_pcr", "api_close", "close", "close_flags", "frozen_minutes", "close_jump", "source",
+                "fetched_at")
+        d = str(day["session_date"])
+        with self.con:
+            self.con.execute("DELETE FROM pcr_minutes WHERE session_date=?", (d,))
+            self.con.execute("DELETE FROM pcr_days WHERE session_date=?", (d,))
+            self.con.execute(f"INSERT INTO pcr_days ({', '.join(cols)}, saved_at)"  # noqa: S608 - fixed columns
+                             f" VALUES ({', '.join('?' * (len(cols) + 1))})",
+                             (*(day[c] for c in cols), (at or now_ist()).isoformat()))
+            self.con.executemany("INSERT INTO pcr_minutes VALUES (?,?,?,?,?)",
+                                 [(d, m["minute"], m["pcr"], m["spot"], int(m["spot_suspect"])) for m in minutes])
+
+    def save_oi_day(self, day: Mapping[str, Any], strikes: Sequence[Mapping[str, Any]], *,
+                    at: datetime | None = None) -> None:
+        """One end-of-day OI table (per strike), replacing any earlier copy of that day."""
+        cols = ("session_date", "underlying_key", "expiry", "strikes", "total_calls", "total_puts", "source",
+                "fetched_at")
+        d = str(day["session_date"])
+        with self.con:
+            self.con.execute("DELETE FROM oi_strikes WHERE session_date=?", (d,))
+            self.con.execute("DELETE FROM oi_days WHERE session_date=?", (d,))
+            self.con.execute(f"INSERT INTO oi_days ({', '.join(cols)}, saved_at)"  # noqa: S608 - fixed columns
+                             f" VALUES ({', '.join('?' * (len(cols) + 1))})",
+                             (*(day[c] for c in cols), (at or now_ist()).isoformat()))
+            self.con.executemany("INSERT INTO oi_strikes VALUES (?,?,?,?)",
+                                 [(d, s["strike"], s["call_oi"], s["put_oi"]) for s in strikes])
+
+    def pcr_saved_days(self) -> set[date]:
+        return {date.fromisoformat(r[0]) for r in self.con.execute("SELECT session_date FROM pcr_days")}
+
+    def oi_saved_days(self) -> set[date]:
+        return {date.fromisoformat(r[0]) for r in self.con.execute("SELECT session_date FROM oi_days")}
+
+    def pcr_day(self, day: date) -> dict[str, Any] | None:
+        row = self.con.execute("SELECT * FROM pcr_days WHERE session_date=?", (day.isoformat(),)).fetchone()
+        return None if row is None else dict(row)
+
+    def pcr_spots_before(self, day: date, points: int) -> tuple[float, ...]:
+        """The first ``points`` spot values of the latest saved PCR day strictly before ``day`` (or ``()``)."""
+        row = self.con.execute("SELECT MAX(session_date) FROM pcr_days WHERE session_date<?",
+                               (day.isoformat(),)).fetchone()
+        if row is None or row[0] is None:
+            return ()
+        return tuple(r[0] for r in self.con.execute(
+            "SELECT spot FROM pcr_minutes WHERE session_date=? ORDER BY minute LIMIT ?", (row[0], points)))
+
+    def oi_strikes_before(self, day: date) -> tuple[tuple[float, float | None, float | None], ...]:
+        """(strike, call_oi, put_oi) of the latest saved OI day strictly before ``day`` (or ``()``)."""
+        row = self.con.execute("SELECT MAX(session_date) FROM oi_days WHERE session_date<?",
+                               (day.isoformat(),)).fetchone()
+        if row is None or row[0] is None:
+            return ()
+        return tuple((r[0], r[1], r[2]) for r in self.con.execute(
+            "SELECT strike, call_oi, put_oi FROM oi_strikes WHERE session_date=? ORDER BY strike", (row[0],)))
+
+    def daily_close(self, instrument_key: str, day: date) -> float | None:
+        row = self.con.execute("SELECT close FROM daily_candles WHERE instrument_key=? AND session_date=?",
+                               (instrument_key, day.isoformat())).fetchone()
+        return None if row is None else float(row[0])
 
     def save_report(self, name: str, body: str, *, at: datetime | None = None) -> None:
         with self.con:

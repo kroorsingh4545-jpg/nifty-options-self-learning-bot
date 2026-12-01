@@ -458,3 +458,59 @@ CREATE TABLE IF NOT EXISTS shadow_variants (
     computed_at          TEXT NOT NULL,
     PRIMARY KEY (variant, variant_version, signal_id)
 ) WITHOUT ROWID;
+
+-- ---------------------------------------------------------------------------
+-- v9 (daily-research step `pcr-oi`): Upstox market analytics of the nearest
+-- NIFTY expiry, one row per trading day. Review data only: never read by trading.
+-- A day is saved only when complete (last PCR bucket 15:40), non-empty and not a
+-- copy of the previous saved day. source: API = downloaded, IMPORT = copied from
+-- saved Upstox replies (scratch/analytics-check/history, Nov 2026).
+-- ---------------------------------------------------------------------------
+CREATE TABLE IF NOT EXISTS pcr_days (
+    session_date     TEXT PRIMARY KEY,
+    underlying_key   TEXT NOT NULL,
+    expiry           TEXT NOT NULL,
+    bucket_minutes   INTEGER NOT NULL,
+    points           INTEGER NOT NULL CHECK (points > 0),
+    first_time       TEXT NOT NULL,
+    last_time        TEXT NOT NULL,
+    day_pcr          REAL,
+    api_close        REAL,              -- spot_closing_price exactly as Upstox returned it
+    close            REAL,              -- api_close ONLY when it passed the close checks; NULL = never use it
+    close_flags      TEXT NOT NULL,     -- '' = clean; e.g. 'FROZEN 15:15-15:29 (15 min); JUMP +179.00 (+0.69 %)'
+    frozen_minutes   INTEGER NOT NULL,  -- identical spot values in a row up to the last bucket before 15:30
+    close_jump       REAL,              -- api_close - the last spot before 15:30, in index points
+    source           TEXT NOT NULL CHECK (source IN ('API','IMPORT')),
+    fetched_at       TEXT,
+    saved_at         TEXT NOT NULL,
+    CHECK ((close IS NULL) = (close_flags <> '' OR api_close IS NULL))
+) WITHOUT ROWID;
+
+CREATE TABLE IF NOT EXISTS pcr_minutes (
+    session_date  TEXT NOT NULL REFERENCES pcr_days(session_date),
+    minute        TEXT NOT NULL,        -- HH:MM IST, bucket time as Upstox returned it
+    pcr           REAL,
+    spot          REAL,                 -- spot_price as Upstox returned it
+    spot_suspect  INTEGER NOT NULL CHECK (spot_suspect IN (0,1)),  -- 1: in the close freeze, or the flagged close
+    PRIMARY KEY (session_date, minute)
+) WITHOUT ROWID;
+
+CREATE TABLE IF NOT EXISTS oi_days (
+    session_date    TEXT PRIMARY KEY,
+    underlying_key  TEXT NOT NULL,
+    expiry          TEXT NOT NULL,
+    strikes         INTEGER NOT NULL CHECK (strikes > 0),
+    total_calls     REAL,
+    total_puts      REAL,
+    source          TEXT NOT NULL CHECK (source IN ('API','IMPORT')),
+    fetched_at      TEXT,
+    saved_at        TEXT NOT NULL
+) WITHOUT ROWID;
+
+CREATE TABLE IF NOT EXISTS oi_strikes (
+    session_date  TEXT NOT NULL REFERENCES oi_days(session_date),
+    strike        REAL NOT NULL,
+    call_oi       REAL,
+    put_oi        REAL,
+    PRIMARY KEY (session_date, strike)
+) WITHOUT ROWID;
