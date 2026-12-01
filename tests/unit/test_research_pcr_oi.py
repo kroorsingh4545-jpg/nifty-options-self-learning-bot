@@ -382,6 +382,28 @@ def test_import_applies_the_same_checks_and_is_safe_to_run_again(tmp_path: Path,
     assert again.saved == [] and sum("already saved" in s for s in again.skipped) == 4
 
 
+def test_a_malformed_saved_file_is_rejected_and_the_import_goes_on(tmp_path: Path, store: ResearchStore) -> None:
+    raw = tmp_path / "raw"
+    raw.mkdir()
+    good = pcr_data(25600.0)
+    _reply(raw / "pcr_1m_2026-11-27.json", "pcr", date(2026, 11, 27), "2026-12-01", good)
+    (raw / "pcr_1m_2026-11-26.json").write_text('{"status": 200, "params": {"instrument_k', encoding="utf-8")
+    (raw / "oi_2026-11-26.json").write_text("[1, 2, 3]", encoding="utf-8")  # valid JSON, wrong shape
+    (raw / "oi_2026-11-23.json").write_bytes(b"\xff\xfe\x00not utf-8")
+    _reply(raw / "oi_2026-11-25.json", "oi", date(2026, 11, 25), "2026-13-01", oi_data(1))  # impossible expiry
+    (raw / "pcr_1m_2026-11-20.json").write_text(json.dumps(  # params is a list, not a mapping
+        {"status": 200, "params": [KEY], "body": {"data": good}}), encoding="utf-8")
+    (raw / "pcr_1m_2026-13-45.json").write_text("{}", encoding="utf-8")  # matches the name pattern, not a date
+    res = import_saved(store, tmp_path, KEY, S, is_trading_day=is_trading_day)  # must not raise
+    assert len(res.saved) == 1 and res.saved[0].startswith("pcr 2026-11-27")
+    assert len(res.rejected) == 6
+    assert sum("unreadable or not a usable" in r for r in res.rejected) == 5
+    assert any("pcr_1m_2026-13-45.json has no valid date" in r for r in res.rejected)
+    assert store.pcr_saved_days() == {date(2026, 11, 27)} and store.oi_saved_days() == set()
+    again = import_saved(store, tmp_path, KEY, S, is_trading_day=is_trading_day)
+    assert again.saved == [] and len(again.rejected) == 6  # rejected files are tried again, never half-saved
+
+
 def test_the_committed_research_yaml_holds_the_pcr_oi_settings() -> None:
     s = load_research_config().pcr_oi
     assert (s.lookback_days, s.max_calls, s.min_gap_seconds, s.bucket_interval) == (14, 12, 1.2, 1)

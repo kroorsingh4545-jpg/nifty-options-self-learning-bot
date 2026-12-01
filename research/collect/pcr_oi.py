@@ -323,16 +323,31 @@ async def download_pcr_oi(source: AnalyticsSource, store: ResearchStore, key: st
 
 
 def _saved_reply(path: Path, key: str) -> tuple[date, dict[str, Any], str | None] | None:
-    """(expiry, data, fetched_at) of one saved Upstox reply, or None when it is not a usable 200 reply."""
-    rec = json.loads(path.read_text(encoding="utf-8"))
-    params = rec.get("params") or {}
+    """(expiry, data, fetched_at) of one saved Upstox reply, or None when it is not a usable 200 reply.
+
+    A file that cannot be read or parsed (truncated, not JSON, wrong shape, bad expiry date) is also None:
+    the import rejects that one file and goes on with the rest."""
+    try:
+        rec = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, UnicodeDecodeError, ValueError):
+        return None
+    if not isinstance(rec, dict):
+        return None
+    params = rec.get("params")
     body = rec.get("body")
-    if rec.get("status") != 200 or params.get("instrument_key") != key or not isinstance(body, dict):
+    if not isinstance(params, dict) or not isinstance(body, dict):
+        return None
+    if rec.get("status") != 200 or params.get("instrument_key") != key:
         return None
     data = body.get("data")
     if not isinstance(data, dict) or not params.get("expiry"):
         return None
-    return date.fromisoformat(str(params["expiry"])), data, rec.get("fetched_at")
+    try:
+        expiry = date.fromisoformat(str(params["expiry"]))
+    except ValueError:
+        return None
+    fetched = rec.get("fetched_at")
+    return expiry, data, fetched if isinstance(fetched, str) else None
 
 
 def import_saved(store: ResearchStore, directory: Path, key: str, s: PcrOiSection, *,
@@ -344,7 +359,10 @@ def import_saved(store: ResearchStore, directory: Path, key: str, s: PcrOiSectio
     files: list[tuple[date, str, Path]] = []
     for kind, prefix in (("pcr", "pcr_1m_"), ("oi", "oi_")):
         for p in folder.glob(f"{prefix}????-??-??.json"):
-            files.append((date.fromisoformat(p.stem[-10:]), kind, p))
+            try:
+                files.append((date.fromisoformat(p.stem[-10:]), kind, p))
+            except ValueError:
+                summary.rejected.append(f"{kind}: {p.name} has no valid date in its name")
     if not files:
         summary.skipped.append(f"no saved replies in {folder}")
         return summary
@@ -358,7 +376,7 @@ def import_saved(store: ResearchStore, directory: Path, key: str, s: PcrOiSectio
             continue
         got = _saved_reply(p, key)
         if got is None:
-            summary.rejected.append(f"{kind} {d}: {p.name} is not a usable Upstox reply for {key}")
+            summary.rejected.append(f"{kind} {d}: {p.name} is unreadable or not a usable Upstox 200 reply for {key}")
             continue
         exp, data, fetched_at = got
         _accept(store, kind, d, key, exp, data, s, "IMPORT", fetched_at, summary)
