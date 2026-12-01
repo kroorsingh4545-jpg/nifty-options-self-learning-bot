@@ -738,7 +738,8 @@ def _data_quality(args: argparse.Namespace, cfg: BotConfig, rcfg: ResearchConfig
                   trading: sqlite3.Connection) -> int:
     q = rcfg.data_quality
     th = QualityThresholds(quote_interval_seconds=q.quote_interval_seconds, min_completeness=q.min_completeness,
-                           max_gap_seconds=q.max_gap_seconds, max_missing_share=q.max_missing_share,
+                           max_gap_seconds=q.max_gap_seconds, long_gap_seconds=q.long_gap_seconds,
+                           max_long_gaps=q.max_long_gaps, max_missing_share=q.max_missing_share,
                            abnormal_spread_pct=q.abnormal_spread_pct,
                            max_abnormal_spread_share=q.max_abnormal_spread_share,
                            stale_trade_seconds=q.stale_trade_seconds,

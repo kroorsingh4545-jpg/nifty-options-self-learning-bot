@@ -62,7 +62,9 @@ class DataQualitySection(_Frozen):
 
     quote_interval_seconds: float = Field(default=5.0, gt=0.0, le=60.0)  # the bot's market_recording interval
     min_completeness: float = Field(default=0.99, gt=0.0, le=1.0)
-    max_gap_seconds: float = Field(default=30.0, gt=0.0)
+    max_gap_seconds: float = Field(default=60.0, gt=0.0)  # longest single gap allowed
+    long_gap_seconds: float = Field(default=20.0, gt=0.0)  # a gap longer than this counts as "long" ...
+    max_long_gaps: int = Field(default=5, ge=0)  # ... and a day may have at most this many
     max_missing_share: float = Field(default=0.01, ge=0.0, le=1.0)
     abnormal_spread_pct: float = Field(default=5.0, gt=0.0)
     max_abnormal_spread_share: float = Field(default=0.01, ge=0.0, le=1.0)

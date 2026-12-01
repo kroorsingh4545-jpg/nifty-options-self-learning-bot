@@ -37,7 +37,9 @@ chain:
 data_quality:
   quote_interval_seconds: 5         # the bot's market_recording.quote_interval_seconds
   min_completeness: 0.99            # samples recorded / expected, per instrument, over its subscribed span
-  max_gap_seconds: 30               # longest silence between two samples of one instrument
+  max_gap_seconds: 60               # longest single silence of the index / future / VIX (one reconnect is 27-36 s)
+  long_gap_seconds: 20              # a silence longer than this counts as a long gap ...
+  max_long_gaps: 5                  # ... and more than this many long gaps in one session fails the day
   max_missing_share: 0.01           # IV, Greeks, tbq/tsq, bid/ask: at most 1 % of option rows without them
   abnormal_spread_pct: 5.0          # (ask - bid) / mid above this is abnormal ...
   max_abnormal_spread_share: 0.01   # ... and may affect at most 1 % of option quotes
