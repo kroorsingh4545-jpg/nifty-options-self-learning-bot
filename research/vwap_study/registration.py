@@ -19,18 +19,20 @@ PAPER trades.
 
 from __future__ import annotations
 
+import copy
 import hashlib
 import json
 from datetime import date
 from typing import Any
 
-STUDY_VERSION = "s1.v1"
+STUDY_VERSION = "s1.v2"
+V1_REGISTERED_ON = date(2026, 12, 1)
 REGISTERED_ON = date(2026, 12, 1)
 #: the only independent evidence: sessions on or after this day (forward shadow, needs owner approval)
 FORWARD_FROM = date(2026, 12, 2)
 
-STUDY_S1: dict[str, Any] = {
-    "version": STUDY_VERSION,
+STUDY_S1_V1: dict[str, Any] = {
+    "version": "s1.v1",
     "scope": "research only; Upstox data already stored; never changes the PAPER bot, a strategy, a risk limit, "
              "a configuration value or an existing test; LIVE is never enabled",
     "data": {
@@ -174,12 +176,36 @@ STUDY_S1: dict[str, Any] = {
 }
 
 
+#: v2 (2026-12-01, before the full-history run): only H6 TRAIL40 changes. Reason: with the 20 % stop, 1 R is 20 % of
+#: the premium, so the 2 R target sits at +40 %; a trailing stop that starts at +40 % can never act before that
+#: target, so v1 TRAIL40 was the same trade as H2 T2R by construction (seen in the one-month trial, Oct 2025, as
+#: identical results). v2 TRAIL40 has no fixed target. Nothing else changes; no full-history result existed.
+STUDY_S1: dict[str, Any] = {
+    **copy.deepcopy(STUDY_S1_V1),
+    "version": STUDY_VERSION,
+    "hypotheses": {**STUDY_S1_V1["hypotheses"], "H6": STUDY_S1_V1["hypotheses"]["H6"].replace(
+        "TRAIL40 = activation 40 %, step 15 % (both with the 2 R target)",
+        "TRAIL40 = activation 40 %, step 15 %, NO fixed target (exit by the trailing stop, the 20 % stop or "
+        "15:10) [v2]")},
+    "amendment_v2": {
+        "registered": "2026-12-01, before the full-history run; only the one-month trial (Oct 2025) had run",
+        "change": "H6 TRAIL40 without the 2 R target (TRAIL25 unchanged, still with the 2 R target)",
+        "reason": "v1 TRAIL40 could never act: its +40 % trailing start equals the +40 % (2 R) target, so it was "
+                  "identical to H2 T2R by construction",
+        "v1_fingerprint": "20ba632f7dc37facae187ff108df6af8f0aa9f442bf20a42cd5d8685f675de3e",
+    },
+}
+assert STUDY_S1["hypotheses"]["H6"] != STUDY_S1_V1["hypotheses"]["H6"]
+
+
 def fingerprint(study: dict[str, Any] = STUDY_S1) -> str:
     """SHA-256 of the canonical JSON of the study design."""
     return hashlib.sha256(json.dumps(study, sort_keys=True, separators=(",", ":")).encode("utf-8")).hexdigest()
 
 
-#: the fingerprint recorded in docs/s1-vwap-preregistration.md
-REGISTERED_FINGERPRINT = "20ba632f7dc37facae187ff108df6af8f0aa9f442bf20a42cd5d8685f675de3e"
+#: the fingerprints recorded in docs/s1-vwap-preregistration.md
+V1_FINGERPRINT = "20ba632f7dc37facae187ff108df6af8f0aa9f442bf20a42cd5d8685f675de3e"
+REGISTERED_FINGERPRINT = "00a3a2a769031c7b9568162fb93eb8e19f71cdb2ad7383302f0b7ccf6e729e7f"
 
-__all__ = ["FORWARD_FROM", "REGISTERED_FINGERPRINT", "REGISTERED_ON", "STUDY_S1", "STUDY_VERSION", "fingerprint"]
+__all__ = ["FORWARD_FROM", "REGISTERED_FINGERPRINT", "REGISTERED_ON", "STUDY_S1", "STUDY_S1_V1", "STUDY_VERSION",
+           "V1_FINGERPRINT", "fingerprint"]

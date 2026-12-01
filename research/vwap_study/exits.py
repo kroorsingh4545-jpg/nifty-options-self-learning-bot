@@ -48,13 +48,13 @@ class ExitSpec:
         return r
 
 
-#: the pre-registered variants (STUDY_S1 H1, H2, H6)
+#: the pre-registered variants (STUDY_S1 s1.v2: H1, H2, H6)
 BOT = ExitSpec("BOT")
 H2_EXITS = (ExitSpec("HOLD", no_target=True, trailing=False), ExitSpec("T1R", target_r=1.0, trailing=False),
             ExitSpec("T2R", target_r=2.0, trailing=False), ExitSpec("T3R", target_r=3.0, trailing=False))
 H6_EXITS = (ExitSpec("TIME15", time_stop_minutes=15), ExitSpec("TIME30", time_stop_minutes=30),
             ExitSpec("HALF", half_at_r=1.0), ExitSpec("TRAIL25", trail_activation=25.0, trail_step=10.0),
-            ExitSpec("TRAIL40", trail_activation=40.0, trail_step=15.0))
+            ExitSpec("TRAIL40", trail_activation=40.0, trail_step=15.0, no_target=True))  # s1.v2: no fixed target
 
 
 def simulate(s: Session, e: Entry, p: Pricer, f: Fills, base: TradeRules, spec: ExitSpec,

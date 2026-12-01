@@ -24,6 +24,7 @@ from research.orb_study.setups import Entry
 from research.orb_study.stats import TEST_YEARS, apply_bonferroni, bootstrap_means, pass_rule, summary
 from research.shadow.rules import TradeRules
 from research.vwap_study.exits import BOT, H2_EXITS, H6_EXITS, ExitSpec, simulate
+from research.vwap_study.registration import STUDY_VERSION
 from research.vwap_study.signals import VwapSignal
 
 SEED = 20261201
@@ -179,7 +180,7 @@ def run(sessions: Sequence[Session], signals: Sequence[VwapSignal], *, mk: Marke
         progress: Callable[[str], None] | None = None) -> dict[str, Any]:
     by_day = {s.day: s for s in sessions}
     tests: dict[str, dict[str, Any]] = {}
-    rep: dict[str, Any] = {"study": "s1.v1", "signals_source": PROXY, "label": ESTIMATE, "data": data or {}}
+    rep: dict[str, Any] = {"study": STUDY_VERSION, "signals_source": PROXY, "label": ESTIMATE, "data": data or {}}
     entries: list[tuple[Entry, Session]] = [(entry_of(g, by_day[g.day]), by_day[g.day]) for g in signals
                                             if g.day in by_day]
     rep["signals"] = {"total": len(entries), "ce": sum(1 for e, _ in entries if e.direction > 0),

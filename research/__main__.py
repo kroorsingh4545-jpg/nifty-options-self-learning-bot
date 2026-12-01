@@ -850,6 +850,11 @@ def _vwap_study(args: argparse.Namespace, cfg: BotConfig, rcfg: ResearchConfig, 
                          data=check, progress=lambda m: print(m, file=sys.stderr, flush=True))
     rep["calibration"] = calib
     rep["gate"] = dict(gate.__dict__)
+    rep["known_issues"] = [
+        "expiry calendar: 21 Oct 2025 (Diwali, Muhurat-only session) is treated as a weekly expiry because the "
+        "daily session list contains the Muhurat session; the real expiry moved to Mon 20 Oct 2025. Affects the "
+        "H5 expiry-day grouping (20 Oct counted as an ordinary day) and the option estimates' days to expiry on "
+        "14-20 Oct 2025. Pre-existing (research.sessions, shared with E1); not fixed in this study."]
     trial = args.start is not None or args.end is not None
     rep["trial"] = {"start": str(args.start), "end": str(args.end)} if trial else None
     body = json.dumps(rep, indent=1, default=str)

@@ -1,4 +1,23 @@
-# Study S1: VWAP + EMA on history: pre-registration (design s1.v1)
+# Study S1: VWAP + EMA on history: pre-registration (design s1.v1, amended to s1.v2)
+
+> **Amendment s1.v2, registered 2026-12-01, before the full-history run.** Fingerprint of the current design
+> (`STUDY_S1`, version `s1.v2`): **`00a3a2a769031c7b9568162fb93eb8e19f71cdb2ad7383302f0b7ccf6e729e7f`**. The v1 design
+> is kept unchanged in the code as `STUDY_S1_V1` (fingerprint below).
+>
+> **Only change: H6 TRAIL40 now has no fixed target** (exit by the trailing stop, the 20 % stop or 15:10). TRAIL25 is
+> unchanged (activation 25 %, step 10 %, with the 2 R target).
+>
+> **Reason:** with the 20 % stop, 1 R is 20 % of the premium, so the 2 R target is at +40 %. A trailing stop that
+> starts at +40 % can never act before that target, so v1 TRAIL40 was the same trade as H2 T2R by construction. This
+> showed up as identical numbers in the one-month code trial (Oct 2025), which is the only run made so far; no
+> full-history result existed when v2 was registered. The trial's numbers are not evidence and are not reported.
+>
+> **Known data issue (not fixed in this study):** the expiry calendar treats 21 Oct 2025 (Diwali, Muhurat-only
+> session) as a weekly expiry because the daily session list contains the Muhurat session; the real expiry moved to
+> Monday 20 Oct 2025. It affects the H5 grouping of that week and the estimated days-to-expiry for 14-20 Oct 2025.
+> It comes from `research.sessions`, shared with E1, and is noted in the report.
+
+## Original registration (s1.v1)
 
 Registered: **2026-12-01**, in its own commit, BEFORE any result of the study was computed. Only the step-1 data
 inventory (which instruments and date ranges exist) had been looked at.

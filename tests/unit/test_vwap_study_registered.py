@@ -5,12 +5,15 @@ from __future__ import annotations
 from datetime import date
 from pathlib import Path
 
+from research.vwap_study.exits import H2_EXITS, H6_EXITS
 from research.vwap_study.registration import (
     FORWARD_FROM,
     REGISTERED_FINGERPRINT,
     REGISTERED_ON,
     STUDY_S1,
+    STUDY_S1_V1,
     STUDY_VERSION,
+    V1_FINGERPRINT,
     fingerprint,
 )
 
@@ -35,5 +38,20 @@ def test_registration_dates_and_scope() -> None:
     assert "PROXY" in STUDY_S1["proxy"]["label"] and "ESTIMATE" in STUDY_S1["option_estimates"]["label"]
 
 
+def test_v1_is_kept_unchanged_and_v2_changes_only_h6_trail40() -> None:
+    assert fingerprint(STUDY_S1_V1) == V1_FINGERPRINT and V1_FINGERPRINT in DOC.read_text(encoding="utf-8")
+    assert STUDY_VERSION == "s1.v2" and STUDY_S1_V1["version"] == "s1.v1"
+    changed = {k for k in STUDY_S1 if STUDY_S1.get(k) != STUDY_S1_V1.get(k)}
+    assert changed == {"version", "hypotheses", "amendment_v2"}
+    assert {h for h in STUDY_S1["hypotheses"] if STUDY_S1["hypotheses"][h] != STUDY_S1_V1["hypotheses"][h]} == {"H6"}
+    assert "NO fixed target" in STUDY_S1["hypotheses"]["H6"]
+
+
+def test_coded_trail40_has_no_target_and_differs_from_t2r() -> None:
+    trail40 = next(s for s in H6_EXITS if s.name == "TRAIL40")
+    t2r = next(s for s in H2_EXITS if s.name == "T2R")
+    assert trail40.no_target and trail40 != t2r
+
+
 def test_any_change_changes_the_fingerprint() -> None:
-    assert fingerprint({**STUDY_S1, "version": "s1.v2"}) != REGISTERED_FINGERPRINT
+    assert fingerprint({**STUDY_S1, "version": "s1.v3"}) != REGISTERED_FINGERPRINT
