@@ -267,10 +267,14 @@ def _pnl(opened: Sequence[OpenSide], f: Fills, qty: int, marks: Mapping[int, tup
     return gross - charges, gross, charges
 
 
-def run_trade(ch: Chain, sides: Sequence[Side], entry: time, stop: float, f: Fills, *, lots: int | None = None
-              ) -> dict[str, Any]:
+def run_trade(ch: Chain, sides: Sequence[Side], entry: time, stop: float, f: Fills, *, lots: int | None = None,
+              side_stops: bool = True, position_stop: str = "RISK") -> dict[str, Any]:
     """Open ``sides`` at ``entry``, monitor every minute, close on the side stops, the position stop or the time
-    exit. ``lots`` None = size by the registered rule; an int = that many lots (the descriptive 1-lot run)."""
+    exit. ``lots`` None = size by the registered rule; an int = that many lots (the descriptive 1-lot run).
+    tbs.v2 switches (the defaults are tbs.v1): ``side_stops`` False = no per-side stop; ``position_stop``
+    "RISK" = close all at minus the risk to the stops, "MAX_LOSS" = at minus the max loss at expiry (+ charges)."""
+    if position_stop not in ("RISK", "MAX_LOSS"):
+        raise ValueError(f"unknown position stop {position_stop!r}")
     if not covered(legs_of(sides)):  # defined risk only: never simulate a naked short
         return {"outcome": "NO_DATA", "why": "structure not covered"}
     ms0 = ch.to_ms(ch.day, entry)
@@ -298,7 +302,7 @@ def run_trade(ch: Chain, sides: Sequence[Side], entry: time, stop: float, f: Fil
     if n == 0:
         return {"outcome": "NO_TRADE_RISK", **base}
     qty = n * f.lot
-    planned = rpl * n
+    planned = (rpl if position_stop == "RISK" else mlpl) * n
     end = ch.to_ms(ch.day, EXIT_TIME)
     ms = ms0 + MONITOR_SECONDS * 1000
     exit_reason = "TIME_EXIT"
@@ -311,7 +315,7 @@ def run_trade(ch: Chain, sides: Sequence[Side], entry: time, stop: float, f: Fil
             wq = ch.options[(o.side.wing, o.side.call)].at(ms, STALE_QUOTE_MAX_AGE_S)
             if sq is None or wq is None or sq.mid is None:
                 continue  # no usable quote this minute: nothing can trigger on it
-            if sq.mid >= (1 + stop) * o.short_mid0:
+            if side_stops and sq.mid >= (1 + stop) * o.short_mid0:
                 _close_side(o, ch, ms, f, "SIDE_STOP")
                 continue
             assert sq.ask is not None and wq.bid is not None

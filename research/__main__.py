@@ -34,7 +34,7 @@ so may ``chain-schedule`` (about 5 calls per scheduled time);
     breakout-strength-study  Study S8: weak vs strong ORB breakouts (train 2022-24, test 2025-26); JSON stored
     pricer-check       Study T1: the research option pricer vs archived option mids by DTE / moneyness; JSON stored
     mc-drawdown        Study T2: Monte Carlo drawdowns of assumed premium-selling shapes (synthetic); JSON stored
-    tbs-shadow         TBS S1 (09:20 iron fly) / S2 (13:30 far-OTM spreads) SHADOW on archived quotes; never orders
+    tbs-shadow [--v1]  TBS S1 (09:20 iron fly) / S2 (13:30 far-OTM spreads) SHADOW, tbs.v2 per 1 lot; never orders
     calendar           derived session calendar + weekly expiries for a year
     forecast           build forecast (before each session) and outcome rows from stored history
     report [--json]    forecast-vs-reality and volatility report (markdown, or JSON); JSON also stored
@@ -169,6 +169,8 @@ from research.tbs_shadow.simulate import Q as TbsQ
 from research.tbs_shadow.simulate import Series as TbsSeries
 from research.tbs_shadow.simulate import render as render_tbs
 from research.tbs_shadow.simulate import run as run_tbs
+from research.tbs_shadow.v2 import render as render_tbs_v2
+from research.tbs_shadow.v2 import run as run_tbs_v2
 from research.trading_readonly import (
     TradingDbUnavailableError,
     closed_trades,
@@ -300,7 +302,9 @@ def _parser() -> argparse.ArgumentParser:
                                                            help="print JSON instead of text")
     sub.add_parser("mc-drawdown").add_argument("--json", action="store_true", help="print JSON instead of text")
     sub.add_parser("pricer-check").add_argument("--json", action="store_true", help="print JSON instead of text")
-    sub.add_parser("tbs-shadow").add_argument("--json", action="store_true", help="print JSON instead of text")
+    tbs = sub.add_parser("tbs-shadow")
+    tbs.add_argument("--json", action="store_true", help="print JSON instead of text")
+    tbs.add_argument("--v1", action="store_true", help="reproduce tbs.v1 (Rs 1,000 budget gate) instead of tbs.v2")
     gate = sub.add_parser("day-gate")
     gate.add_argument("--day", type=date.fromisoformat, required=True, help="a session stored in the research store")
     sub.add_parser("forecast")
@@ -1356,7 +1360,8 @@ def _tbs_ms(day: date, t: time) -> int:
 
 
 def _tbs_shadow(args: argparse.Namespace, cfg: BotConfig, rcfg: ResearchConfig, store: ResearchStore) -> int:
-    """TBS shadow S1 / S2 (design STUDY_TBS tbs.v1) on archived quotes of the nearest expiry. Never an order."""
+    """TBS shadow S1 / S2 on archived quotes of the nearest expiry: tbs.v2 (1 lot, rupees and R; report
+    tbs_shadow_v2), or tbs.v1 with --v1 (report tbs_shadow). Never an order."""
     nkey = rcfg.instruments.nifty_index_key
     sessions = store.daily_sessions(nkey)
     if not sessions:
@@ -1408,10 +1413,16 @@ def _tbs_shadow(args: argparse.Namespace, cfg: BotConfig, rcfg: ResearchConfig, 
               else f"more than one lot size in the contract list: {sorted(lots)}")
         return 1
     fills = orb_study_fills(cfg, 0.05, lots.pop())
-    rep = run_tbs(chains, fills, data={"sessions": [c.day.isoformat() for c in chains], "skipped": skipped})
+    data = {"sessions": [c.day.isoformat() for c in chains], "skipped": skipped}
+    if args.v1:
+        rep = run_tbs(chains, fills, data=data)
+        name, lines = "tbs_shadow", render_tbs
+    else:
+        rep = run_tbs_v2(chains, fills, data=data)
+        name, lines = "tbs_shadow_v2", render_tbs_v2
     body = json.dumps(rep, indent=1, default=str)
-    store.save_report("tbs_shadow", body)
-    print(body if args.json else "\n".join(render_tbs(rep)))
+    store.save_report(name, body)
+    print(body if args.json else "\n".join(lines(rep)))
     return 0
 
 

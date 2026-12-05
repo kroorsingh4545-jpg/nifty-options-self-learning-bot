@@ -2,16 +2,17 @@
 rem Double-click AFTER 15:40 on a trading day (or at the weekend): daily research update.
 rem Research layer only (read-only market data). It never starts, stops or talks to the
 rem PAPER bot, never touches trading settings and places no orders.
-rem   1/10 history --to today   refresh NIFTY and India VIX candles (resumable, a few Upstox calls)
-rem   2/10 pcr-oi               Upstox 1-minute PCR + end-of-day OI per strike, days not yet saved (max 12 calls)
-rem   3/10 summarize-quotes     copy the bot's recorded option quotes into 1-minute bars (no Upstox call)
-rem   4/10 archive-quotes       copy the bot's raw 5-second quotes before their 30-day purge (no Upstox call)
-rem   5/10 data-quality         audit of what the bot recorded, saved to logs\research\data-quality-YYYY-MM-DD.txt
-rem   6/10 chain-snapshot       option-chain snapshot: nearest expiries + next monthly (a few Upstox calls)
-rem   7/10 shadow               counterfactual outcome of every signal, saved to logs\research\shadow-YYYY-MM-DD.txt
-rem   8/10 variants             forward shadow variants A and B next to the ORB, saved to logs\research\variants-YYYY-MM-DD.txt
-rem   9/10 forecast             outcome rows + the next session's forecast (no Upstox call)
-rem   10/10 report              saved to logs\research\report-YYYY-MM-DD.md (no Upstox call)
+rem   1/11 history --to today   refresh NIFTY and India VIX candles (resumable, a few Upstox calls)
+rem   2/11 pcr-oi               Upstox 1-minute PCR + end-of-day OI per strike, days not yet saved (max 12 calls)
+rem   3/11 summarize-quotes     copy the bot's recorded option quotes into 1-minute bars (no Upstox call)
+rem   4/11 archive-quotes       copy the bot's raw 5-second quotes before their 30-day purge (no Upstox call)
+rem   5/11 tbs-shadow           TBS S1 / S2 shadow (tbs.v2, 1 lot, never an order), saved to logs\research\tbs-shadow-YYYY-MM-DD.txt
+rem   6/11 data-quality         audit of what the bot recorded, saved to logs\research\data-quality-YYYY-MM-DD.txt
+rem   7/11 chain-snapshot       option-chain snapshot: nearest expiries + next monthly (a few Upstox calls)
+rem   8/11 shadow               counterfactual outcome of every signal, saved to logs\research\shadow-YYYY-MM-DD.txt
+rem   9/11 variants             forward shadow variants A and B next to the ORB, saved to logs\research\variants-YYYY-MM-DD.txt
+rem   10/11 forecast            outcome rows + the next session's forecast (no Upstox call)
+rem   11/11 report              saved to logs\research\report-YYYY-MM-DD.md (no Upstox call)
 rem Research refuses Upstox calls on weekdays 08:30-15:40 IST, so this stops with a message if run too early.
 rem
 rem Which Python (same environments as start-office.bat / start-home.bat):
@@ -65,7 +66,7 @@ for /f %%d in ('powershell -NoProfile -Command "Get-Date -Format yyyy-MM-dd"') d
 if not exist "logs\research" mkdir "logs\research"
 set "FAILED="
 
-echo === 1/10  History ^(NIFTY + India VIX up to today^) ===
+echo === 1/11  History ^(NIFTY + India VIX up to today^) ===
 "%PY%" -m research history --to today
 set "RC=%ERRORLEVEL%"
 if "%RC%"=="3" (
@@ -80,22 +81,31 @@ if "%RC%"=="3" (
 if not "%RC%"=="0" set "FAILED=%FAILED% history"
 echo.
 
-echo === 2/10  PCR and OI ^(Upstox market analytics, last 14 days not yet saved^) ===
+echo === 2/11  PCR and OI ^(Upstox market analytics, last 14 days not yet saved^) ===
 "%PY%" -m research pcr-oi
 if errorlevel 1 set "FAILED=%FAILED% pcr-oi"
 echo.
 
-echo === 3/10  Recorded option quotes ^(trading database, read-only^) ===
+echo === 3/11  Recorded option quotes ^(trading database, read-only^) ===
 "%PY%" -m research summarize-quotes
 if errorlevel 1 set "FAILED=%FAILED% summarize-quotes"
 echo.
 
-echo === 4/10  Raw quote archive ^(trading database, read-only^) ===
+echo === 4/11  Raw quote archive ^(trading database, read-only^) ===
 "%PY%" -m research archive-quotes
 if errorlevel 1 set "FAILED=%FAILED% archive-quotes"
 echo.
 
-echo === 5/10  Data quality ^(trading database, read-only^) ===
+echo === 5/11  TBS shadow S1 / S2 ^(archived quotes, research only, never an order^) ===
+"%PY%" -m research tbs-shadow > "logs\research\tbs-shadow-%TODAY%.txt"
+if errorlevel 1 (
+  set "FAILED=%FAILED% tbs-shadow"
+) else (
+  type "logs\research\tbs-shadow-%TODAY%.txt"
+)
+echo.
+
+echo === 6/11  Data quality ^(trading database, read-only^) ===
 "%PY%" -m research data-quality > "logs\research\data-quality-%TODAY%.txt"
 if errorlevel 1 (
   set "FAILED=%FAILED% data-quality"
@@ -104,12 +114,12 @@ if errorlevel 1 (
 )
 echo.
 
-echo === 6/10  Option-chain snapshot ===
+echo === 7/11  Option-chain snapshot ===
 "%PY%" -m research chain-snapshot
 if errorlevel 1 set "FAILED=%FAILED% chain-snapshot"
 echo.
 
-echo === 7/10  Shadow outcomes ^(trading database and bot log, read-only^) ===
+echo === 8/11  Shadow outcomes ^(trading database and bot log, read-only^) ===
 "%PY%" -m research shadow > "logs\research\shadow-%TODAY%.txt"
 if errorlevel 1 (
   set "FAILED=%FAILED% shadow"
@@ -118,7 +128,7 @@ if errorlevel 1 (
 )
 echo.
 
-echo === 8/10  Shadow variants A and B next to the current ORB ^(trading database read-only^) ===
+echo === 9/11  Shadow variants A and B next to the current ORB ^(trading database read-only^) ===
 "%PY%" -m research variants > "logs\research\variants-%TODAY%.txt"
 if errorlevel 1 (
   set "FAILED=%FAILED% variants"
@@ -127,12 +137,12 @@ if errorlevel 1 (
 )
 echo.
 
-echo === 9/10  Forecasts ^(outcomes + next session^) ===
+echo === 10/11  Forecasts ^(outcomes + next session^) ===
 "%PY%" -m research forecast
 if errorlevel 1 set "FAILED=%FAILED% forecast"
 echo.
 
-echo === 10/10  Report ===
+echo === 11/11  Report ===
 "%PY%" -m research report > "logs\research\report-%TODAY%.md"
 if errorlevel 1 (
   set "FAILED=%FAILED% report"
