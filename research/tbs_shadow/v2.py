@@ -40,10 +40,13 @@ def variant_sides(ch: Chain, strategy: str, which: str, ms: int, spot: float) ->
     return sides, ""
 
 
-def run_session(ch: Chain, f: Fills) -> dict[str, dict[str, Any]]:
-    """One session: one 1-lot trade per variant."""
+Variants = dict[str, tuple[str, str, float | None, str]]
+
+
+def run_session(ch: Chain, f: Fills, variants: Variants = VARIANTS) -> dict[str, dict[str, Any]]:
+    """One session: one 1-lot trade per variant (``variants``: tbs.v2's, or tbs.v3's with S1b's price stop)."""
     out: dict[str, dict[str, Any]] = {}
-    for name, (strategy, which, stop, pstop) in VARIANTS.items():
+    for name, (strategy, which, stop, pstop) in variants.items():
         entry = S1_ENTRY if strategy == "S1" else S2_ENTRY
         ms0 = ch.to_ms(ch.day, entry)
         spot = ch.spot(ms0)
@@ -116,12 +119,15 @@ def summarise(rows: Sequence[dict[str, Any]]) -> dict[str, Any]:
             "verdict": v, "interval_mean_r": interval, "all_by_dte": by_dte}
 
 
-def run(chains: Sequence[Chain], f: Fills, *, data: dict[str, Any] | None = None) -> dict[str, Any]:
-    per: dict[str, list[dict[str, Any]]] = {name: [] for name in VARIANTS}
+def run(chains: Sequence[Chain], f: Fills, *, data: dict[str, Any] | None = None, variants: Variants = VARIANTS,
+        version: str = STUDY_VERSION) -> dict[str, Any]:
+    """tbs.v2 by default; tbs.v3 = ``run(..., variants=registration_v3.VARIANTS, version="tbs.v3")`` (the
+    judgement, its first session and everything else are the same)."""
+    per: dict[str, list[dict[str, Any]]] = {name: [] for name in variants}
     for ch in sorted(chains, key=lambda c: c.day):
-        for name, row in run_session(ch, f).items():
+        for name, row in run_session(ch, f, variants).items():
             per[name].append(row)
-    return {"study": STUDY_VERSION, "shadow_only": True, "lots": LOTS, "lot": f.lot,
+    return {"study": version, "shadow_only": True, "lots": LOTS, "lot": f.lot,
             "judged_from": EVAL_FIRST_SESSION.isoformat(), "data": data or {},
             "summary": {name: summarise(rows) for name, rows in per.items()}, "sessions": per}
 

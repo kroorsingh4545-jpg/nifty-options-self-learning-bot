@@ -157,7 +157,8 @@ def test_daily_research_script_runs_the_tbs_shadow_after_the_quote_archive() -> 
     archive, tbs = text.index("-m research archive-quotes"), text.index("-m research tbs-shadow")
     assert archive < tbs  # the shadow reads the quotes archived the same evening
     assert '-m research tbs-shadow > "logs\\research\\tbs-shadow-%TODAY%.txt"' in text
-    assert "tbs-shadow --v1" not in text  # the evening run is the current design (tbs.v2)
+    assert "tbs-shadow --v1" not in text and "tbs-shadow --v2" not in text  # the current design (tbs.v3)
+    assert "tbs.v3" in text
     assert "/10 " not in text and "=== 11/11  Report" in text  # renumbered consistently
 
 

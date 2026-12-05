@@ -272,9 +272,13 @@ def run_trade(ch: Chain, sides: Sequence[Side], entry: time, stop: float, f: Fil
     """Open ``sides`` at ``entry``, monitor every minute, close on the side stops, the position stop or the time
     exit. ``lots`` None = size by the registered rule; an int = that many lots (the descriptive 1-lot run).
     tbs.v2 switches (the defaults are tbs.v1): ``side_stops`` False = no per-side stop; ``position_stop``
-    "RISK" = close all at minus the risk to the stops, "MAX_LOSS" = at minus the max loss at expiry (+ charges)."""
-    if position_stop not in ("RISK", "MAX_LOSS"):
+    "RISK" = close all at minus the risk to the stops, "MAX_LOSS" = at minus the max loss at expiry (+ charges).
+    tbs.v3: "MAX_LOSS_PRICE" = close all when the PRICE loss on mids reaches the max loss at expiry from the entry
+    mids (no spread, slippage or charge in the stop; they are in the result); only without side stops."""
+    if position_stop not in ("RISK", "MAX_LOSS", "MAX_LOSS_PRICE"):
         raise ValueError(f"unknown position stop {position_stop!r}")
+    if position_stop == "MAX_LOSS_PRICE" and side_stops:
+        raise ValueError("the price-only position stop is registered only without side stops (tbs.v3 S1b)")
     if not covered(legs_of(sides)):  # defined risk only: never simulate a naked short
         return {"outcome": "NO_DATA", "why": "structure not covered"}
     ms0 = ch.to_ms(ch.day, entry)
@@ -303,26 +307,36 @@ def run_trade(ch: Chain, sides: Sequence[Side], entry: time, stop: float, f: Fil
         return {"outcome": "NO_TRADE_RISK", **base}
     qty = n * f.lot
     planned = (rpl if position_stop == "RISK" else mlpl) * n
+    entry_mid_cash = sum((o.wing_q0.mid or 0.0) - o.short_mid0 for o in opened)
+    price_limit = max_loss_per_unit(legs_of([o.side for o in opened]), entry_mid_cash) * qty
     end = ch.to_ms(ch.day, EXIT_TIME)
     ms = ms0 + MONITOR_SECONDS * 1000
     exit_reason = "TIME_EXIT"
     while ms < end and any(o.closed_at is None for o in opened):
         marks: dict[int, tuple[float, float]] = {}
+        mids: dict[int, tuple[float, float]] = {}
         for i, o in enumerate(opened):
             if o.closed_at is not None:
                 continue
             sq = ch.options[(o.side.short, o.side.call)].at(ms, STALE_QUOTE_MAX_AGE_S)
             wq = ch.options[(o.side.wing, o.side.call)].at(ms, STALE_QUOTE_MAX_AGE_S)
-            if sq is None or wq is None or sq.mid is None:
+            if sq is None or wq is None or sq.mid is None or wq.mid is None:
                 continue  # no usable quote this minute: nothing can trigger on it
             if side_stops and sq.mid >= (1 + stop) * o.short_mid0:
                 _close_side(o, ch, ms, f, "SIDE_STOP")
                 continue
             assert sq.ask is not None and wq.bid is not None
             marks[i] = (buy_price(sq.ask, f), sell_price(wq.bid, f))
+            mids[i] = (sq.mid, wq.mid)
         if all(o.closed_at is not None or i in marks for i, o in enumerate(opened)):
-            net, _, _ = _pnl(opened, f, qty, marks)
-            if net <= -planned and any(o.closed_at is None for o in opened):
+            if position_stop == "MAX_LOSS_PRICE":
+                price_loss = sum((s_mid - o.short_mid0) - (w_mid - (o.wing_q0.mid or 0.0))
+                                 for o, (s_mid, w_mid) in ((opened[i], m) for i, m in mids.items())) * qty
+                hit = price_loss >= price_limit
+            else:
+                net, _, _ = _pnl(opened, f, qty, marks)
+                hit = net <= -planned
+            if hit and any(o.closed_at is None for o in opened):
                 for o in opened:
                     if o.closed_at is None:
                         _close_side(o, ch, ms, f, "POSITION_STOP")
