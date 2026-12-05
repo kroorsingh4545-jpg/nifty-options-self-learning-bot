@@ -32,6 +32,7 @@ so may ``chain-schedule`` (about 5 calls per scheduled time);
     day-filter-study   Study S7: no-trade day filter (train 2022-24, test 2025-26) + ORB false breakouts; JSON stored
     day-gate --day D   Study S7 shadow gate: ALLOW / SKIP per strategy for one stored session (never blocks a trade)
     breakout-strength-study  Study S8: weak vs strong ORB breakouts (train 2022-24, test 2025-26); JSON stored
+    mc-drawdown        Study T2: Monte Carlo drawdowns of assumed premium-selling shapes (synthetic); JSON stored
     calendar           derived session calendar + weekly expiries for a year
     forecast           build forecast (before each session) and outcome rows from stored history
     report [--json]    forecast-vs-reality and volatility report (markdown, or JSON); JSON also stored
@@ -105,6 +106,8 @@ from research.forecast.intraday import render_text as render_intraday
 from research.forecast.intraday import study as intraday_study
 from research.forecast.intraday import windows as intraday_windows
 from research.forecast.run import run_build
+from research.montecarlo.simulate import render as render_mc
+from research.montecarlo.simulate import run as run_mc
 from research.orb_study.data import LAST_BAR, Session, bar_close, data_check, exclusion_reason, make_session
 from research.orb_study.options import Fills, Market, Pricer, our_exit_long
 from research.orb_study.registration import STUDY_E1
@@ -266,6 +269,7 @@ def _parser() -> argparse.ArgumentParser:
                      help="reproduce the s7.v1 run (its broader expiry correction); stored as s7_day_filter_study_v1")
     sub.add_parser("breakout-strength-study").add_argument("--json", action="store_true",
                                                            help="print JSON instead of text")
+    sub.add_parser("mc-drawdown").add_argument("--json", action="store_true", help="print JSON instead of text")
     gate = sub.add_parser("day-gate")
     gate.add_argument("--day", type=date.fromisoformat, required=True, help="a session stored in the research store")
     sub.add_parser("forecast")
@@ -1217,6 +1221,15 @@ def _breakout_strength_study(args: argparse.Namespace, cfg: BotConfig, rcfg: Res
     return 0
 
 
+def _mc_drawdown(args: argparse.Namespace, store: ResearchStore) -> int:
+    """Study T2 (design STUDY_T2 t2.v1): one-year drawdowns of assumed premium-selling shapes. Synthetic only."""
+    rep = run_mc(progress=lambda m: print(m, file=sys.stderr, flush=True))
+    body = json.dumps(rep, indent=1, default=str)
+    store.save_report("t2_montecarlo_drawdown", body)
+    print(body if args.json else "\n".join(render_mc(rep)))
+    return 0
+
+
 def _day_gate(args: argparse.Namespace, cfg: BotConfig, rcfg: ResearchConfig, store: ResearchStore) -> int:
     """S7 shadow gate for one stored session, with the filters chosen by the stored s7_day_filter_study report."""
     body = store.latest_report("s7_day_filter_study")
@@ -1401,6 +1414,8 @@ def _dispatch(args: argparse.Namespace, cfg: BotConfig, rcfg: ResearchConfig, st
         return _day_filter_study(args, cfg, rcfg, store)
     if cmd == "breakout-strength-study":
         return _breakout_strength_study(args, cfg, rcfg, store)
+    if cmd == "mc-drawdown":
+        return _mc_drawdown(args, store)
     if cmd == "day-gate":
         return _day_gate(args, cfg, rcfg, store)
     if cmd == "vwap-study":

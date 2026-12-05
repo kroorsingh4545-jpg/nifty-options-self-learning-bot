@@ -35,7 +35,7 @@ SHAPES: dict[str, tuple[float, float, float]] = {
     "FAR_OTM_WIDE_STOP": (0.85, 0.04, -0.60),
 }
 EXPECTANCIES_R = (-0.05, 0.0, 0.05)
-#: rupees: the bot's PAPER ceiling and smaller candidates (never above hard_limits)
+#: rupees: the bot's PAPER per-trade ceiling and smaller candidates (never above it)
 RISK_PER_TRADE = (1_000.0, 1_500.0, 2_000.0, 3_000.0)
 #: rupees of max loss per lot of the hedged structure (granularity: lots = floor(budget / this))
 MAX_LOSS_PER_LOT = (1_000.0, 2_000.0, 3_000.0)
