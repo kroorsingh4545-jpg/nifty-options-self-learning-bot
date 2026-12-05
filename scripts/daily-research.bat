@@ -6,7 +6,7 @@ rem   1/11 history --to today   refresh NIFTY and India VIX candles (resumable, 
 rem   2/11 pcr-oi               Upstox 1-minute PCR + end-of-day OI per strike, days not yet saved (max 12 calls)
 rem   3/11 summarize-quotes     copy the bot's recorded option quotes into 1-minute bars (no Upstox call)
 rem   4/11 archive-quotes       copy the bot's raw 5-second quotes before their 30-day purge (no Upstox call)
-rem   5/11 tbs-shadow           TBS S1 / S2 shadow (tbs.v2, 1 lot, never an order), saved to logs\research\tbs-shadow-YYYY-MM-DD.txt
+rem   5/11 tbs-shadow           TBS S1 / S2 shadow (tbs.v3, 1 lot, never an order), saved to logs\research\tbs-shadow-YYYY-MM-DD.txt
 rem   6/11 data-quality         audit of what the bot recorded, saved to logs\research\data-quality-YYYY-MM-DD.txt
 rem   7/11 chain-snapshot       option-chain snapshot: nearest expiries + next monthly (a few Upstox calls)
 rem   8/11 shadow               counterfactual outcome of every signal, saved to logs\research\shadow-YYYY-MM-DD.txt
