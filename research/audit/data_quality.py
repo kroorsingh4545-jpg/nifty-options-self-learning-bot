@@ -15,7 +15,8 @@ What is checked:
   leaves the window is not a gap; the window running short is.
 * market completeness and gaps: the NIFTY index, the future and India VIX
   are always subscribed, so each is checked on its own (share of session
-  slots with a sample, and the longest silence).
+  slots with a sample, the longest silence, and how many silences were
+  long: one WebSocket reconnect is allowed, a run of them is not).
 * missing fields: IV, Greeks, resting total buy / sell quantity, bid / ask
   (options)
 * quote sanity: crossed quotes (bid > ask; on the NIFTY future a WARNING
@@ -52,7 +53,13 @@ Row = Mapping[str, Any]
 class QualityThresholds:
     quote_interval_seconds: float = 5.0
     min_completeness: float = 0.99
-    max_gap_seconds: float = 30.0  # always-subscribed instruments (index, future, VIX)
+    # Always-subscribed instruments (index, future, VIX). One normal WebSocket
+    # self-reconnect leaves a 27-36 s hole (30 Nov 2026: 11:39, 13:38, 13:43), so
+    # a single gap up to max_gap_seconds is allowed; a day fails on any longer gap,
+    # or on more than max_long_gaps gaps longer than long_gap_seconds.
+    max_gap_seconds: float = 60.0
+    long_gap_seconds: float = 20.0
+    max_long_gaps: int = 5
     max_missing_share: float = 0.01  # per field, over the option rows
     abnormal_spread_pct: float = 5.0  # (ask - bid) / mid, in %
     max_abnormal_spread_share: float = 0.01
@@ -100,6 +107,7 @@ def _instrument_stats(rows: Sequence[Row], th: QualityThresholds, sess: _Session
         "rows": len(rows), "first": times[0].isoformat(), "last": times[-1].isoformat(), "slots": len(slots),
         "session_completeness": len(slots) / sess.slots,
         "max_gap_seconds": round(max(gaps), 1) if gaps else None,
+        "long_gaps": sum(1 for g in gaps if g > th.long_gap_seconds),
         "missing_bid_ask": len(rows) - len(two_sided),
         "crossed": sum(1 for r in two_sided if r["bid"] > r["ask"]),
         "abnormal_spreads": sum(1 for x in spreads if x > th.abnormal_spread_pct),
@@ -180,6 +188,8 @@ def day_quality(day: date, option_rows: Sequence[Row], market_rows: Sequence[Row
               f"{k}: completeness {s['session_completeness']:.3f} < {th.min_completeness}")
         check(s["max_gap_seconds"] is not None and s["max_gap_seconds"] <= th.max_gap_seconds,
               f"{k}: gap of {s['max_gap_seconds']} s")
+        check(s["long_gaps"] <= th.max_long_gaps,
+              f"{k}: {s['long_gaps']} gaps longer than {th.long_gap_seconds:g} s (at most {th.max_long_gaps})")
 
     idx = _by_key(market_rows).get(index_key, [])
     clock: float | None = None

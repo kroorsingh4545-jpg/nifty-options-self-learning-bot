@@ -182,6 +182,43 @@ def test_gaps_missing_fields_and_bad_quotes_are_flagged(tmp_path: Path) -> None:
     assert rep["options"]["NSE_FO|1CE"]["max_gap_seconds"] == 3605.0  # ... but it is reported
 
 
+def _silence(rows: list[dict[str, Any]], key: str, start: datetime, seconds: float) -> list[dict[str, Any]]:
+    """``key`` goes silent for exactly ``seconds`` after ``start`` (a sample at both ends)."""
+    lo, hi = start, start + timedelta(seconds=seconds)
+    kept = [r for r in rows if r["instrument_key"] != key
+            or not lo < datetime.fromisoformat(str(r["received_at"])) < hi]
+    edge = next(r for r in rows if r["instrument_key"] == key)
+    return kept + [dict(edge, received_at=hi.isoformat(), exchange_time=hi.isoformat())]
+
+
+def test_one_websocket_reconnect_gap_of_32_seconds_is_clean(tmp_path: Path) -> None:
+    bot_db(tmp_path / "trading.db")
+    opts, mkts, sigs = _rows(tmp_path / "trading.db")
+    rep = _quality(opts, _silence(mkts, INDEX, t(11, 39, 30), 32), sigs)
+    assert rep["market"][INDEX]["max_gap_seconds"] == 32.0 and rep["market"][INDEX]["long_gaps"] == 1
+    assert rep["clean"], rep["problems"]
+
+
+def test_a_single_gap_over_60_seconds_fails(tmp_path: Path) -> None:
+    bot_db(tmp_path / "trading.db")
+    opts, mkts, sigs = _rows(tmp_path / "trading.db")
+    rep = _quality(opts, _silence(mkts, INDEX, t(11, 39, 30), 70), sigs)
+    assert not rep["clean"]
+    assert f"{INDEX}: gap of 70.0 s" in rep["problems"]
+
+
+def test_more_than_five_long_gaps_fail_even_when_each_is_short(tmp_path: Path) -> None:
+    bot_db(tmp_path / "trading.db")
+    opts, mkts, sigs = _rows(tmp_path / "trading.db")
+    for h in (10, 11, 12, 13, 14):
+        mkts = _silence(mkts, FUT, t(h, 0), 25)
+    five = _quality(opts, mkts, sigs)
+    assert five["market"][FUT]["long_gaps"] == 5 and five["clean"], five["problems"]
+    six = _quality(opts, _silence(mkts, FUT, t(15, 0), 25), sigs)
+    assert not six["clean"]
+    assert f"{FUT}: 6 gaps longer than 20 s (at most 5)" in six["problems"]
+
+
 def test_a_contract_that_moves_in_and_out_of_the_window_is_not_a_gap(tmp_path: Path) -> None:
     bot_db(tmp_path / "trading.db")
     opts, mkts, sigs = _rows(tmp_path / "trading.db")
