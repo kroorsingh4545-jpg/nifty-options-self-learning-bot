@@ -357,19 +357,22 @@ a message and does nothing.
    database is opened read-only);
 4. `archive-quotes` copies the bot's **raw 5-second** option and market quotes into the research database before
    the bot's 30-day purge (no Upstox call; read-only);
-5. `data-quality` audits what the bot recorded today and saves it to `logs\research\data-quality-YYYY-MM-DD.txt`
+5. `tbs-shadow` runs the pre-registered TBS shadow simulators S1 (09:20 iron butterfly) and S2 (13:30 far-OTM
+   credit spreads) on the archived quotes, 1 lot per variant in rupees and R (`docs/tbs-shadow-v2-preregistration.md`;
+   research only, never an order, no Upstox call), saved to `logs\research\tbs-shadow-YYYY-MM-DD.txt`;
+6. `data-quality` audits what the bot recorded today and saves it to `logs\research\data-quality-YYYY-MM-DD.txt`
    (see *Data quality* in `docs/research.md`);
-6. `chain-snapshot` saves an option-chain snapshot of the nearest expiries plus the next monthly (a few calls);
-7. `shadow` simulates every recorded strategy signal on the recorded quotes and saves the counterfactual outcomes
+7. `chain-snapshot` saves an option-chain snapshot of the nearest expiries plus the next monthly (a few calls);
+8. `shadow` simulates every recorded strategy signal on the recorded quotes and saves the counterfactual outcomes
    with their volatility evidence (IV, Greeks, decay and costs vs the expected move), the regime and
    Momentum Pulse at each signal, and the shadow decision engine's verdict (never used for trading)
    to `logs\research\shadow-YYYY-MM-DD.txt` (see *Shadow mode* in `docs/research.md`; no Upstox call);
-8. `variants` runs the pre-registered forward shadow variants (A: our ORB entries with the ORB-study exit;
+9. `variants` runs the pre-registered forward shadow variants (A: our ORB entries with the ORB-study exit;
    B: 30-minute retest, long ATM) on the recorded quotes and prints them per session next to the current ORB,
    saved to `logs\research\variants-YYYY-MM-DD.txt` (`docs/shadow-variants-preregistration.md`; no Upstox call);
-9. `forecast` adds today's outcome and **tomorrow's forecast**, made before the open so it is recorded live and
+10. `forecast` adds today's outcome and **tomorrow's forecast**, made before the open so it is recorded live and
    can never be changed later;
-10. `report` saves the full report to `logs\research\report-YYYY-MM-DD.md`.
+11. `report` saves the full report to `logs\research\report-YYYY-MM-DD.md`.
 
 **One-off import of the PCR / OI already saved by hand** (the ten days 16-30 Nov 2026 in
 `scratch\analytics-check\history`). No Upstox call; the same checks as step 2; days already saved are left

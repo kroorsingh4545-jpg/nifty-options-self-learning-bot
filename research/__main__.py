@@ -34,6 +34,7 @@ so may ``chain-schedule`` (about 5 calls per scheduled time);
     breakout-strength-study  Study S8: weak vs strong ORB breakouts (train 2022-24, test 2025-26); JSON stored
     pricer-check       Study T1: the research option pricer vs archived option mids by DTE / moneyness; JSON stored
     mc-drawdown        Study T2: Monte Carlo drawdowns of assumed premium-selling shapes (synthetic); JSON stored
+    tbs-shadow [--v1]  TBS S1 (09:20 iron fly) / S2 (13:30 far-OTM spreads) SHADOW, tbs.v2 per 1 lot; never orders
     calendar           derived session calendar + weekly expiries for a year
     forecast           build forecast (before each session) and outcome rows from stored history
     report [--json]    forecast-vs-reality and volatility report (markdown, or JSON); JSON also stored
@@ -161,6 +162,15 @@ from research.shadow.variants import report as variants_report
 from research.smoke import run_smoke
 from research.sources import ReadOnlyAnalyticsSource, ReadOnlySource
 from research.store import ResearchStore
+from research.tbs_shadow.registration import FIRST_SESSION as TBS_FIRST
+from research.tbs_shadow.registration import STRIKE_STEP as TBS_STRIKE_STEP
+from research.tbs_shadow.simulate import Chain as TbsChain
+from research.tbs_shadow.simulate import Q as TbsQ
+from research.tbs_shadow.simulate import Series as TbsSeries
+from research.tbs_shadow.simulate import render as render_tbs
+from research.tbs_shadow.simulate import run as run_tbs
+from research.tbs_shadow.v2 import render as render_tbs_v2
+from research.tbs_shadow.v2 import run as run_tbs_v2
 from research.trading_readonly import (
     TradingDbUnavailableError,
     closed_trades,
@@ -292,6 +302,9 @@ def _parser() -> argparse.ArgumentParser:
                                                            help="print JSON instead of text")
     sub.add_parser("mc-drawdown").add_argument("--json", action="store_true", help="print JSON instead of text")
     sub.add_parser("pricer-check").add_argument("--json", action="store_true", help="print JSON instead of text")
+    tbs = sub.add_parser("tbs-shadow")
+    tbs.add_argument("--json", action="store_true", help="print JSON instead of text")
+    tbs.add_argument("--v1", action="store_true", help="reproduce tbs.v1 (Rs 1,000 budget gate) instead of tbs.v2")
     gate = sub.add_parser("day-gate")
     gate.add_argument("--day", type=date.fromisoformat, required=True, help="a session stored in the research store")
     sub.add_parser("forecast")
@@ -1342,6 +1355,77 @@ def _pricer_check(args: argparse.Namespace, cfg: BotConfig, rcfg: ResearchConfig
     return 0
 
 
+def _tbs_ms(day: date, t: time) -> int:
+    return _ms(datetime.combine(day, t, tzinfo=IST))
+
+
+def _tbs_shadow(args: argparse.Namespace, cfg: BotConfig, rcfg: ResearchConfig, store: ResearchStore) -> int:
+    """TBS shadow S1 / S2 on archived quotes of the nearest expiry: tbs.v2 (1 lot, rupees and R; report
+    tbs_shadow_v2), or tbs.v1 with --v1 (report tbs_shadow). Never an order."""
+    nkey = rcfg.instruments.nifty_index_key
+    sessions = store.daily_sessions(nkey)
+    if not sessions:
+        print("no NIFTY daily history yet: run `python -m research history` first")
+        return 1
+    cal = SessionCalendar.from_sessions(sessions, configured_holidays=cfg.settings.market_session.holidays)
+    step = cfg.strategies.strategies["orb_options"].strike_selection.strike_step
+    if step != TBS_STRIKE_STEP:
+        print(f"configured strike step {step} differs from the registered {TBS_STRIKE_STEP}")
+        return 1
+    contracts = _option_contracts(store, nkey)
+    days = sorted(d for d in store.archived_days("OPT") if d >= TBS_FIRST)
+    chains: list[TbsChain] = []
+    skipped: dict[str, int] = {}
+    lots = {c.lot_size for c in contracts}
+    for day in days:
+        lo_ms, hi_ms = _tbs_ms(day, time(9, 0)), _tbs_ms(day, time(15, 35))
+        last = store.last_archived_quote(nkey, hi_ms, kind="MKT", max_age_ms=hi_ms - lo_ms)
+        if last is None:
+            skipped["session without archived NIFTY quotes"] = skipped.get("session without archived NIFTY "
+                                                                           "quotes", 0) + 1
+            continue
+        ref = float(last["ltp"])
+        options: dict[tuple[float, bool], TbsSeries] = {}
+        expiry: date | None = None
+        for c in sorted((c for c in contracts if c.expiry >= day and abs(c.strike - ref) <= 2000),
+                        key=lambda c: c.expiry):
+            if expiry is not None and c.expiry != expiry:
+                break
+            rows = store.archived_quotes(c.instrument_key, lo_ms, hi_ms)
+            if not rows:
+                continue
+            expiry = c.expiry
+            options[(c.strike, c.option_type == "CE")] = TbsSeries(
+                [TbsQ(int(r["received_ms"]), r["bid"], r["ask"], float(r["delta"]) if r["delta"] is not None
+                      else None) for r in rows])
+        if expiry is None:
+            skipped["no archived option quotes"] = skipped.get("no archived option quotes", 0) + 1
+            continue
+        dte = sum(1 for k in range(1, (expiry - day).days + 1) if cal.is_trading_day(day + timedelta(days=k)))
+
+        def spot(ms: int) -> float | None:
+            q = store.last_archived_quote(nkey, ms, kind="MKT", max_age_ms=60_000)
+            return float(q["ltp"]) if q is not None and q["ltp"] else None
+
+        chains.append(TbsChain(day, expiry, dte, options, spot, _tbs_ms))
+    if not chains or len(lots) != 1:
+        print("no archived sessions (run `python -m research archive-quotes`)" if not chains
+              else f"more than one lot size in the contract list: {sorted(lots)}")
+        return 1
+    fills = orb_study_fills(cfg, 0.05, lots.pop())
+    data = {"sessions": [c.day.isoformat() for c in chains], "skipped": skipped}
+    if args.v1:
+        rep = run_tbs(chains, fills, data=data)
+        name, lines = "tbs_shadow", render_tbs
+    else:
+        rep = run_tbs_v2(chains, fills, data=data)
+        name, lines = "tbs_shadow_v2", render_tbs_v2
+    body = json.dumps(rep, indent=1, default=str)
+    store.save_report(name, body)
+    print(body if args.json else "\n".join(lines(rep)))
+    return 0
+
+
 def _mc_drawdown(args: argparse.Namespace, store: ResearchStore) -> int:
     """Study T2 (design STUDY_T2 t2.v1): one-year drawdowns of assumed premium-selling shapes. Synthetic only."""
     rep = run_mc(progress=lambda m: print(m, file=sys.stderr, flush=True))
@@ -1543,6 +1627,8 @@ def _dispatch(args: argparse.Namespace, cfg: BotConfig, rcfg: ResearchConfig, st
         return _mc_drawdown(args, store)
     if cmd == "pricer-check":
         return _pricer_check(args, cfg, rcfg, store)
+    if cmd == "tbs-shadow":
+        return _tbs_shadow(args, cfg, rcfg, store)
     if cmd == "day-gate":
         return _day_gate(args, cfg, rcfg, store)
     if cmd == "vwap-study":

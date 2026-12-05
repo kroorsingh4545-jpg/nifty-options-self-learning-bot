@@ -152,6 +152,15 @@ def test_daily_research_script_runs_only_research_commands() -> None:
     assert "pause" in lowered  # the double-clicked window stays open
 
 
+def test_daily_research_script_runs_the_tbs_shadow_after_the_quote_archive() -> None:
+    text = SCRIPT.read_bytes().decode("utf-8")
+    archive, tbs = text.index("-m research archive-quotes"), text.index("-m research tbs-shadow")
+    assert archive < tbs  # the shadow reads the quotes archived the same evening
+    assert '-m research tbs-shadow > "logs\\research\\tbs-shadow-%TODAY%.txt"' in text
+    assert "tbs-shadow --v1" not in text  # the evening run is the current design (tbs.v2)
+    assert "/10 " not in text and "=== 11/11  Report" in text  # renumbered consistently
+
+
 def test_daily_research_script_keeps_crlf_line_endings() -> None:
     raw = SCRIPT.read_bytes()
     assert b"\r\n" in raw and raw.count(b"\n") == raw.count(b"\r\n")  # batch labels/goto break with LF
