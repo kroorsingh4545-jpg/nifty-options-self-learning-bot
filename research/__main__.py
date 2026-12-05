@@ -27,6 +27,7 @@ so may ``chain-schedule`` (about 5 calls per scheduled time);
     regime-validate    regime + Momentum Pulse hypotheses, purged walk-forward by year on 2022+ history (D4)
     decision-report    the shadow engine's pre-registered forward evaluation (D7); JSON also stored
     orb-direction      how often historical ORB signals moved their own way after 30 and 60 minutes (D7)
+    vwap-study         Study S1: VWAP+EMA on history (INDEX PROXY, ESTIMATED options), calibration; JSON stored
     orb-study          ORB study E1: Groww ORB replication, our exit vs theirs, ESTIMATED option structures; JSON stored
     calendar           derived session calendar + weekly expiries for a year
     forecast           build forecast (before each session) and outcome rows from stored history
@@ -127,6 +128,12 @@ from research.trading_readonly import (
     recorded_signals,
     signal_rows,
 )
+from research.vwap_study.calibrate import Key, candle_end_of_entry, compare
+from research.vwap_study.registration import STUDY_S1
+from research.vwap_study.signals import Candle5, VwapEmaRule, five_minute_candles, vwap_ema_signals
+from research.vwap_study.study import Gate
+from research.vwap_study.study import render_text as render_vwap_study
+from research.vwap_study.study import run as run_vwap_study
 
 NETWORK_COMMANDS = frozenset({"smoke", "history", "pcr-oi", "contracts", "chain-snapshot", "chain-schedule"})
 SESSION_ALLOWED_COMMANDS = frozenset({"contracts", "chain-snapshot", "chain-schedule"})
@@ -221,6 +228,11 @@ def _parser() -> argparse.ArgumentParser:
     sub.add_parser("regime-validate").add_argument("--json", action="store_true", help="print JSON instead of text")
     sub.add_parser("decision-report").add_argument("--json", action="store_true", help="print JSON instead of text")
     sub.add_parser("orb-direction").add_argument("--json", action="store_true", help="print JSON instead of text")
+    vw = sub.add_parser("vwap-study")
+    vw.add_argument("--json", action="store_true", help="print JSON instead of text")
+    vw.add_argument("--start", type=date.fromisoformat, default=None, help="first session (trial run, not stored)")
+    vw.add_argument("--end", type=date.fromisoformat, default=None, help="last session (trial run, not stored)")
+    vw.add_argument("--calibrate-only", action="store_true", help="only the PAPER calibration and proxy check")
     orb = sub.add_parser("orb-study")
     orb.add_argument("--json", action="store_true", help="print JSON instead of text")
     orb.add_argument("--posthoc-ignore-stray-bars", action="store_true",
@@ -354,6 +366,18 @@ def shadow_rules(cfg: BotConfig, tick_size: float) -> dict[str, TradeRules]:
             max_quote_age_seconds=s.paper_broker.max_quote_age_seconds,
             square_off_start=cfg.risk.time_rules.square_off_start)
     return out
+
+
+def vwap_rule(cfg: BotConfig, *, volume_filter: bool = True) -> VwapEmaRule:
+    """The vwap_ema signal rule as plain values (bot configuration read here only)."""
+    st = cfg.strategies.strategies["vwap_ema"]
+    p = st.params
+    return VwapEmaRule(ema_period=int(p["ema_period"]), momentum_bars=int(p["momentum_bars"]),
+                       min_volume_ratio=float(p["min_volume_ratio"]), max_vwap_crosses=int(p["max_vwap_crosses"]),
+                       chop_lookback_bars=int(p["chop_lookback_bars"]),
+                       max_entries=int(p["max_entries_per_direction_per_day"]), window_start=st.entry_window.start,
+                       window_end=st.entry_window.end, timeframe=int(st.timeframe_minutes),
+                       volume_filter=volume_filter)
 
 
 def _ms(at: datetime) -> int:
@@ -722,6 +746,182 @@ def _orb_study(args: argparse.Namespace, cfg: BotConfig, rcfg: ResearchConfig, s
     return 0
 
 
+def _index_minutes(store: ResearchStore, key: str, start: date | None,
+                   end: date | None) -> dict[date, dict[time, tuple[float, float, float, float]]]:
+    """1-minute bars of one research-store instrument by session, optionally restricted to [start, end]."""
+    q = ("SELECT start_time, open, high, low, close FROM minute_candles WHERE instrument_key = ? AND"
+         " interval_minutes = 1 AND complete = 1 AND start_time >= ? AND start_time < ? ORDER BY start_time")
+    lo = (start or date(2000, 1, 1)).isoformat()
+    hi = ((end or date(2100, 1, 1)) + timedelta(days=1)).isoformat()
+    out: dict[date, dict[time, tuple[float, float, float, float]]] = {}
+    for st, o, h, low, c in store.con.execute(q, (key, lo, hi)):
+        t = datetime.fromisoformat(str(st))
+        out.setdefault(t.date(), {})[t.time()] = (float(o), float(h), float(low), float(c))
+    return out
+
+
+def _proxy_candles(day_bars: dict[date, dict[time, tuple[float, float, float, float]]],
+                   days: list[date]) -> list[Candle5]:
+    """INDEX PROXY candles: 5-minute index candles, every candle volume 1 (time-weighted VWAP)."""
+    return [c for day in days for c in five_minute_candles(day, {t: (*b, 1.0) for t, b in day_bars[day].items()})]
+
+
+def _vwap_calibration(cfg: BotConfig, rcfg: ResearchConfig, store: ResearchStore) -> dict[str, object]:
+    """S1 calibration: PAPER vwap_ema signals / trades vs the rule replayed on the recorded futures candles and on
+    the index proxy; proxy check on every session with futures candles. Read-only on the trading database."""
+    trading = open_trading_db_readonly(cfg.database_path)
+    try:
+        sig_rows = trading.execute("SELECT candle_end, option_type, underlying_key FROM signals"
+                                   " WHERE strategy_id = 'vwap_ema' ORDER BY candle_end").fetchall()
+        trade_rows = trading.execute("SELECT entry_time, option_type, net_pnl FROM trades"
+                                     " WHERE strategy_id = 'vwap_ema' AND mode = 'PAPER' ORDER BY entry_time"
+                                     ).fetchall()
+        fut_keys = sorted({str(r["underlying_key"]) for r in sig_rows
+                           if str(r["underlying_key"]).startswith("NSE_FO")})
+        fut: dict[str, list[Candle5]] = {}
+        for k in fut_keys:
+            rows = trading.execute("SELECT start_time, open, high, low, close, volume FROM candles WHERE"
+                                   " instrument_key = ? AND timeframe_minutes = 5 AND complete = 1"
+                                   " ORDER BY start_time", (k,)).fetchall()
+            fut[k] = []
+            for r in rows:
+                t = datetime.fromisoformat(str(r["start_time"]))
+                fut[k].append(Candle5(t.date(), t.time(), float(r["open"]), float(r["high"]), float(r["low"]),
+                                      float(r["close"]), float(r["volume"] or 0)))
+    finally:
+        trading.close()
+
+    def key(day: date, t: time, opt: str) -> Key:
+        return (day, t, 1 if opt == "CE" else -1)
+
+    paper_sigs = [key(datetime.fromisoformat(str(r["candle_end"])).date(),
+                      datetime.fromisoformat(str(r["candle_end"])).time(), str(r["option_type"])) for r in sig_rows]
+    paper_trades = []
+    for r in trade_rows:
+        t = datetime.fromisoformat(str(r["entry_time"]))
+        paper_trades.append(key(t.date(), candle_end_of_entry(t), str(r["option_type"])))
+    real, no_filter = vwap_rule(cfg), vwap_rule(cfg, volume_filter=False)
+    replay: list[Key] = []
+    replay_no_filter: list[Key] = []
+    fut_days: set[date] = set()
+    for cs in fut.values():  # each contract alone: the bot restarts its indicators on a contract change
+        fut_days |= {c.day for c in cs}
+        replay += [(s.day, s.candle_end, s.direction) for s in vwap_ema_signals(cs, real)]
+        replay_no_filter += [(s.day, s.candle_end, s.direction) for s in vwap_ema_signals(cs, no_filter)]
+    first = min([k[0] for k in paper_trades + paper_sigs], default=None)
+    idx = _index_minutes(store, rcfg.instruments.nifty_index_key, first - timedelta(days=10) if first else None,
+                         None) if first else {}
+    proxy = [(s.day, s.candle_end, s.direction) for s in vwap_ema_signals(_proxy_candles(idx, sorted(idx)),
+                                                                          no_filter)]
+    sig_from = min([k[0] for k in paper_sigs], default=None)
+    both = fut_days & set(idx)  # the proxy check compares sessions with futures AND index candles
+    return {
+        "futures_contracts": {k: [str(cs[0].day), str(cs[-1].day), len({c.day for c in cs})]
+                              for k, cs in fut.items() if cs},
+        "index_last_session": str(max(idx)) if idx else None,
+        "paper_signals_vs_futures_replay": compare(
+            "paper", [k for k in paper_sigs if k[0] in fut_days], "replay",
+            [k for k in replay if sig_from is not None and k[0] >= sig_from]),
+        "paper_trades_vs_futures_replay": compare("paper", [k for k in paper_trades if k[0] in fut_days],
+                                                  "replay", replay),
+        "paper_trades_vs_proxy": compare("paper", [k for k in paper_trades if k[0] in idx], "proxy",
+                                         [k for k in proxy if first is not None and k[0] >= first]),
+        "proxy_check_days": [str(x) for x in sorted(both)],
+        "proxy_check_real_vs_proxy": compare("real", [k for k in replay if k[0] in both], "proxy",
+                                             [k for k in proxy if k[0] in both]),
+        "proxy_check_real_without_volume_filter_vs_proxy": compare(
+            "real", [k for k in replay_no_filter if k[0] in both], "proxy", [k for k in proxy if k[0] in both]),
+        "paper_trades_without_futures_candles": [f"{k[0]} {k[1]:%H:%M}" for k in paper_trades
+                                                 if k[0] not in fut_days],
+        "paper_trades": len(trade_rows),
+        "paper_trades_net_total": round(sum(float(r["net_pnl"] or 0) for r in trade_rows), 2),
+        "notes": ["the futures replay starts each contract with a cold EMA (the bot seeds it from the previous "
+                  "session), so the first session of each contract can differ",
+                  "index proxy candles exist only up to the research store's last session"],
+    }
+
+
+def _vwap_study(args: argparse.Namespace, cfg: BotConfig, rcfg: ResearchConfig, store: ResearchStore) -> int:
+    """Study S1 (design STUDY_S1). --start / --end restrict a TRIAL run, which is not stored."""
+    calib = _vwap_calibration(cfg, rcfg, store)
+    if args.calibrate_only:
+        print(json.dumps(calib, indent=1, default=str))
+        return 0
+    nkey, vkey = rcfg.instruments.nifty_index_key, rcfg.instruments.india_vix_key
+    warm = args.start - timedelta(days=10) if args.start else None  # EMA warm-up sessions before the start
+    day_bars = _index_minutes(store, nkey, warm, args.end)
+    vix_bars = {dd: {t: b[3] for t, b in bars.items()}
+                for dd, bars in _index_minutes(store, vkey, warm, args.end).items()}
+    if not day_bars:
+        print("no NIFTY 1-minute history yet: run `python -m research history` first")
+        return 1
+    d = STUDY_S1["data"]
+    min_bars, lot = int(d["session"]["min_bars"]), int(d["lot_size"])
+    sessions = store.daily_sessions(nkey)
+    cal = SessionCalendar.from_sessions(sessions, configured_holidays=cfg.settings.market_session.holidays)
+    used = [day for day in sorted(day_bars) if exclusion_reason(day_bars[day], min_bars=min_bars) is None]
+    in_range = [day for day in used if args.start is None or day >= args.start]
+    first, last = min(day_bars), max(day_bars)
+    hol = [h for y in range(first.year, last.year + 1) for h in cal.holidays_in(y) if first <= h <= last]
+    check = data_check({k: b for k, b in day_bars.items() if args.start is None or k >= args.start}, vix_bars,
+                       min_bars=min_bars, weekday_holidays=hol)
+    keep = set(in_range)
+    signals = [g for g in vwap_ema_signals(_proxy_candles(day_bars, used), vwap_rule(cfg, volume_filter=False))
+               if g.day in keep]
+    vd = pd.read_sql("SELECT session_date, close FROM daily_candles WHERE instrument_key = ? AND complete = 1"
+                     " ORDER BY session_date", store.con, params=(vkey,))
+    vix_close = {date.fromisoformat(str(x)): float(c) for x, c in zip(vd["session_date"], vd["close"], strict=True)}
+    vix_days = sorted(vix_close)
+    prepared = []
+    for day in in_range:
+        prev = [x for x in vix_days if x < day][-1:] if vix_days else []
+        prepared.append(make_session(day, day_bars[day], vix_bars.get(day), vix_close[prev[0]] if prev else None))
+    v = rcfg.volatility
+    shares = trailing_overnight_shares(_nifty_daily(store, nkey), lookback=v.overnight_lookback_sessions,
+                                       reliable_from=rcfg.forecast.reliable_open_from,
+                                       default=v.default_overnight_share)
+    expiries = sorted(e.expiry for e in weekly_expiries(sessions[0], last + timedelta(days=14),
+                                                        rcfg.weekly_expiry_rules, cal,
+                                                        observed=store.observed_expiries(nkey)))
+    exp_set = set(expiries)
+
+    def expiry_of(day: date) -> date | None:
+        return next((e for e in expiries if e >= day), None)
+
+    def share(day: date) -> float:
+        return shares.get(day, v.default_overnight_share)
+
+    def weights(day: date, expiry: date) -> list[float]:
+        return gap_weights(day, expiry, cal.is_trading_day, weekend_gap_weight(v.weekend_variance_multiple,
+                                                                                share(day)))
+
+    tick = rcfg.shadow.option_tick_size
+    st = cfg.strategies.strategies["vwap_ema"]
+    mk = Market(expiry_of=expiry_of, gap_weights=weights, overnight_share=share, r=v.risk_free_rate,
+                q=v.dividend_yield, strike_step=st.strike_selection.strike_step)
+    gate = Gate(max_open=int(st.risk.max_open_trades), max_trades=int(st.risk.max_trades_per_day),
+                cooldown_minutes=int(st.risk.loss_cooldown_minutes),
+                max_consecutive_losses=int(st.risk.max_consecutive_losses),
+                max_daily_loss=float(st.risk.max_daily_loss))
+    rep = run_vwap_study(prepared, signals, mk=mk, fills=orb_study_fills(cfg, tick, lot),
+                         rules=shadow_rules(cfg, tick)["vwap_ema"], gate=gate, is_expiry=lambda x: x in exp_set,
+                         data=check, progress=lambda m: print(m, file=sys.stderr, flush=True))
+    rep["calibration"] = calib
+    rep["gate"] = dict(gate.__dict__)
+    rep["known_issues"] = [
+        "expiry calendar: 21 Oct 2025 (Diwali, Muhurat-only session) is treated as a weekly expiry because the "
+        "daily session list contains the Muhurat session; the real expiry moved to Mon 20 Oct 2025. Affects the "
+        "H5 expiry-day grouping (20 Oct counted as an ordinary day) and the option estimates' days to expiry on "
+        "14-20 Oct 2025. Pre-existing (research.sessions, shared with E1); not fixed in this study."]
+    trial = args.start is not None or args.end is not None
+    rep["trial"] = {"start": str(args.start), "end": str(args.end)} if trial else None
+    body = json.dumps(rep, indent=1, default=str)
+    if not trial:
+        store.save_report("s1_vwap_study", body)
+    print(body if args.json else "\n".join(render_vwap_study(rep)))
+    return 0
+
+
 def _regime_context(cfg: BotConfig, rcfg: ResearchConfig, store: ResearchStore,
                     trading: sqlite3.Connection, history: list[Sample]) -> RegimeContext:
     nkey, vkey = rcfg.instruments.nifty_index_key, rcfg.instruments.india_vix_key
@@ -881,6 +1081,8 @@ def _dispatch(args: argparse.Namespace, cfg: BotConfig, rcfg: ResearchConfig, st
         return _orb_direction(args, cfg, rcfg, store)
     if cmd == "orb-study":
         return _orb_study(args, cfg, rcfg, store)
+    if cmd == "vwap-study":
+        return _vwap_study(args, cfg, rcfg, store)
     if cmd == "forecast":
         summary = run_build(store, rcfg, configured_holidays=cfg.settings.market_session.holidays, now=now_ist())
         for line in summary.lines():
