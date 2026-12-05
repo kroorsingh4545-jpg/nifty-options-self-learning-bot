@@ -11,10 +11,11 @@ from typing import Any
 
 from research.orb_study.options import Fills
 from research.tbs_shadow import v2
+from research.tbs_shadow.registration_v2 import EVAL_FIRST_SESSION as V2_EVAL_FIRST_SESSION
 from research.tbs_shadow.registration_v3 import EVAL_FIRST_SESSION, STUDY_VERSION, VARIANTS
 from research.tbs_shadow.simulate import Chain
 
-if EVAL_FIRST_SESSION != v2.EVAL_FIRST_SESSION:  # registered: the count starts on the same session
+if EVAL_FIRST_SESSION != V2_EVAL_FIRST_SESSION:  # registered: the count starts on the same session
     raise RuntimeError("tbs.v3 must judge from tbs.v2's first session")
 
 
