@@ -209,7 +209,11 @@ class MarketRecordingSection(_Frozen):
     # universe used for entries is the nearest expiry only, and the entry gates read only the
     # NIFTY index and the current future.
     # Next weekly expiry: ATM +/- N strikes, CE and PE (0 = do not record the next expiry).
-    next_expiry_band: int = Field(default=3, ge=0, le=10)
+    next_expiry_band: int = Field(default=3, ge=0, le=25)
+    # Nearest expiry, recording-only wings (TBS item 5): ATM +/- N strikes, CE and PE; only the
+    # strikes beyond instruments.strike_band are extra. The resolver never selects a strike outside
+    # ATM +/- strike_band, so a wing can never be traded. 0 (default) = off: nothing changes.
+    near_expiry_wing_band: int = Field(default=0, ge=0, le=25)
     # India VIX (instruments.india_vix_key) subscribed and its quotes recorded.
     record_vix: bool = True
     # NIFTY index, current future and India VIX quotes (market_quotes) sampled like option quotes.

@@ -90,6 +90,7 @@ market_recording:                # saved for session reviews; trading never read
   option_quote_retention_days: 30 # older option_quotes / market_quotes are deleted at start-up and after the close
   # Recording-only extras (decision-engine D1, owner 2026-11-15). Never traded, never used by an entry gate.
   next_expiry_band: 3            # also record the NEXT weekly expiry, ATM +/- 3 strikes (0 = off)
+  near_expiry_wing_band: 0       # also record the NEAREST expiry out to ATM +/- N strikes (wings, never traded; 0 = off)
   record_vix: true               # subscribe India VIX and record its quotes
   record_market_quotes: true     # NIFTY index, current future and VIX quotes in market_quotes (5 s)
   max_rows_per_flush: 5000       # a backlog is written over several flushes, never in one long write

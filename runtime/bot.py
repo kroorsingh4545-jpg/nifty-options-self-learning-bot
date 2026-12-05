@@ -170,6 +170,9 @@ class TradingBot:
         # Next weekly expiry, ATM +/- market_recording.next_expiry_band: subscribed for RECORDING only.
         # The resolver never sees it, so none of its contracts can be traded.
         self.recording_universe: OptionUniverse | None = None
+        # Nearest expiry, ATM +/- market_recording.near_expiry_wing_band (off by default): RECORDING
+        # only. The resolver uses self.universe, whose select() never leaves ATM +/- strike_band.
+        self.wing_universe: OptionUniverse | None = None
         self._orphaned: set[str] = set()  # recording keys of a universe that no longer exists
         self.engine: TradingEngine | None = None
         self.instruments: dict[str, Instrument] = {}
@@ -339,6 +342,16 @@ class TradingBot:
         else:
             self.recording_universe = None
             self._orphaned |= previous
+        previous = self.wing_universe.subscribed if self.wing_universe is not None else set()
+        if rec.enabled and rec.near_expiry_wing_band > self.cfg.settings.instruments.strike_band and expiries:
+            # Overlaps the trading universe inside ATM +/- strike_band (a shared key is kept while
+            # either wants it); only the strikes beyond it are extra subscriptions.
+            self.wing_universe = OptionUniverse(master.nifty_options(expiries[0]), expiry=expiries[0],
+                                                band=rec.near_expiry_wing_band)
+            self.wing_universe.subscribed = set(previous)
+        else:
+            self.wing_universe = None
+            self._orphaned |= previous
 
     def base_keys(self) -> set[str]:
         """Always-subscribed instruments: NIFTY index (+ current future). The
@@ -360,7 +373,7 @@ class TradingBot:
 
     def subscribed_keys(self) -> set[str]:
         keys = self.base_keys() | self.recording_keys()
-        for u in (self.universe, self.recording_universe):
+        for u in (self.universe, self.recording_universe, self.wing_universe):
             if u is not None:
                 keys |= u.subscribed
         return keys
@@ -527,9 +540,10 @@ class TradingBot:
             return
         held = {t.instrument.instrument_key for t in self.stack.positions.open_trades()}
         add, remove = self.universe.recenter(spot, keep=held)
-        if self.recording_universe is not None:
-            radd, rremove = self.recording_universe.recenter(spot)
-            add, remove = add | radd, remove | rremove
+        for rec_u in (self.recording_universe, self.wing_universe):
+            if rec_u is not None:
+                radd, rremove = rec_u.recenter(spot)
+                add, remove = add | radd, remove | rremove
         remove |= self._orphaned
         self._orphaned = set()
         # A key leaves the feed only when nothing needs it any more: the two universes can share
