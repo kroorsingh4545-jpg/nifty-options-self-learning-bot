@@ -23,7 +23,7 @@ from pathlib import Path
 from typing import Any
 
 from backtest.backtester import TICK_OFFSETS_SECONDS, BacktestResult
-from backtest.metrics import compliance, compliance_status, cost_impact, performance
+from backtest.metrics import compliance, compliance_status, cost_impact, performance, trade_breakdowns
 from backtest.walk_forward import WalkForwardResult
 from core.clock import now_ist
 
@@ -66,6 +66,7 @@ class BacktestReport:
     warnings: list[str] = field(default_factory=list)
     risk_events: dict[str, int] = field(default_factory=dict)
     elapsed_seconds: float = 0.0
+    breakdowns: dict[str, Any] = field(default_factory=dict)  # drawdown duration, by weekday / DTE: total + strategies
 
     def to_dict(self) -> dict[str, Any]:
         return asdict(self)
@@ -126,6 +127,10 @@ def build_report(result: BacktestResult, *, generated_at: datetime | None = None
     pipeline = {sid: {"signals": obs.signals.get(sid, 0), "approved": obs.approved.get(sid, 0),
                       "top_rejections": obs.rejections[sid].most_common(6) if sid in obs.rejections else []}
                 for sid in result.capital}
+    trading_day = result.cfg.settings.market_session.is_trading_day
+    breakdowns = {"total": trade_breakdowns(result.trades, days, is_trading_day=trading_day),
+                  **{sid: trade_breakdowns([t for t in result.trades if t.strategy_id == sid], days,
+                                           is_trading_day=trading_day) for sid in result.capital}}
     risk_events: dict[str, int] = defaultdict(int)
     for e in result.risk_events:
         risk_events[e.event_type] += 1
@@ -151,6 +156,7 @@ def build_report(result: BacktestResult, *, generated_at: datetime | None = None
         compliance_status=compliance_status(checks), compliance=[asdict(c) for c in checks], pipeline=pipeline,
         daily=daily_rows, trades=[_trade_row(t) for t in result.trades], assumptions=assumptions,
         warnings=list(result.warnings), risk_events=dict(risk_events), elapsed_seconds=result.elapsed_seconds,
+        breakdowns=breakdowns,
     )
 
 
@@ -187,6 +193,29 @@ COST_ROWS: tuple[tuple[str, str], ...] = (
 )
 
 
+def _render_breakdowns(r: BacktestReport) -> list[str]:
+    """Drawdown depth and duration, then results by entry weekday and by days to expiry (all strategies)."""
+    if not r.breakdowns:
+        return []
+    out = ["", "## Drawdown duration and breakdowns", "",
+           "| Scope | Max drawdown (₹) | Deepest spell (days) | Longest spell (days) | Under water at end (days) |",
+           "|---|---:|---:|---:|---:|"]
+    for scope, b in r.breakdowns.items():
+        d = b["drawdown"]
+        out.append(f"| {scope} | {_fmt(d['max_drawdown'])} | {d['deepest_spell_days']} | {d['longest_days']} | "
+                   f"{d['underwater_at_end_days']} |")
+    for key, title in (("by_weekday", "entry weekday"), ("by_dte", "days to expiry"),
+                       ("by_vix_tercile", "VIX tercile")):
+        rows = r.breakdowns.get("total", {}).get(key)
+        if not rows:
+            continue
+        out += ["", f"By {title} (all strategies):", "", "| Group | Trades | Net ₹ | Expectancy ₹ | Win % |",
+                "|---|---:|---:|---:|---:|"]
+        out += [f"| {k} | {v['trades']} | {_fmt(v['net_pnl'])} | {_fmt(v['expectancy'])} | {_fmt(v['win_rate_pct'])} |"
+                for k, v in rows.items()]
+    return out
+
+
 def render_markdown(r: BacktestReport, *, max_trades: int = 200) -> str:
     out: list[str] = [f"# Backtest report — {r.label}", ""]
     if r.synthetic:
@@ -213,6 +242,7 @@ def render_markdown(r: BacktestReport, *, max_trades: int = 200) -> str:
     for label, key in COST_ROWS:
         cells = [_fmt(r.costs.get(key))] + [_fmt(r.costs_by_strategy[s].get(key)) for s in sids]
         out.append(f"| {label} | " + " | ".join(cells) + " |")
+    out += _render_breakdowns(r)
     out += ["", f"## Risk compliance: {r.compliance_status}", "", "| Check | Status | Detail |", "|---|---|---|"]
     out += [f"| {c['name']} | {c['status']} | {c['detail']} |" for c in r.compliance]
     if r.risk_events:

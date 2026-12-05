@@ -15,6 +15,9 @@ Definitions (all on CLOSED trades, net of charges unless stated):
                      curve (capital + cumulative net P&L), in rupees and % of
                      the peak
 * average duration   entry fill -> exit fill, minutes
+* drawdown duration  (``trade_breakdowns``) longest and deepest spell below the
+                     running peak of daily net P&L, in trading days, with
+                     per-weekday, per-DTE and optional per-VIX-tercile results
 * cost impact        charges (brokerage, STT, exchange, SEBI, stamp, GST) plus
                      execution costs (spread + slippage vs the replayed price)
 """
@@ -24,9 +27,9 @@ from __future__ import annotations
 import math
 import statistics
 from collections import Counter, defaultdict
-from collections.abc import Sequence
+from collections.abc import Callable, Sequence
 from dataclasses import asdict, dataclass, field
-from datetime import date
+from datetime import date, timedelta
 from typing import Any
 
 from backtest.cost_model import CostAttribution, CostModel, Execution
@@ -130,6 +133,96 @@ def performance(trades: Sequence[TradeRecord], days: Sequence[date], capital: fl
         days_with_trades=len({t.exit_time.date() for t in closed if t.exit_time is not None}),
         exit_reasons=dict(Counter(t.exit_reason or "UNKNOWN" for t in closed)),
     )
+
+
+# --------------------------------------------------------------------------- #
+# Drawdown duration and breakdowns (research reporting; no gate reads them)
+# --------------------------------------------------------------------------- #
+
+WEEKDAYS = ("Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun")
+
+
+def drawdown_duration(day_pnl: Sequence[float]) -> dict[str, Any]:
+    """Depth AND duration of the drawdowns of a daily net P&L series (one value per backtest day, oldest first).
+
+    A spell starts on the first day below the running peak of cumulative P&L and ends on the day that regains it
+    (counted); a spell still open at the end runs to the last day. Durations are in trading days."""
+    peak = cum = depth = 0.0
+    start: int | None = None
+    spells: list[tuple[int, float]] = []
+    for i, x in enumerate(day_pnl):
+        cum += x
+        if cum >= peak - 1e-9:
+            if start is not None:
+                spells.append((i - start + 1, depth))
+                start, depth = None, 0.0
+            peak = max(peak, cum)
+        else:
+            start = i if start is None else start
+            depth = max(depth, peak - cum)
+    open_days = 0
+    if start is not None:
+        open_days = len(day_pnl) - start
+        spells.append((open_days, depth))
+    deepest = max(spells, key=lambda s: (s[1], s[0])) if spells else (0, 0.0)
+    return {"max_drawdown": round(deepest[1], 2), "deepest_spell_days": deepest[0],
+            "longest_days": max((s[0] for s in spells), default=0), "spells": len(spells),
+            "underwater_at_end_days": open_days}
+
+
+def _dte(t: TradeRecord, is_trading_day: Callable[[date], bool]) -> int | None:
+    """Trading sessions after the entry day up to the expiry (0 = expiry day)."""
+    if t.entry_time is None:
+        return None
+    day = t.entry_time.date()
+    if t.expiry < day:
+        return None
+    return sum(1 for k in range(1, (t.expiry - day).days + 1) if is_trading_day(day + timedelta(days=k)))
+
+
+def _dte_key(n: int | None) -> str:
+    return "n/a" if n is None else (str(n) if n < 4 else "4+")
+
+
+def _group(keys: Sequence[str], trades: Sequence[TradeRecord]) -> dict[str, dict[str, Any]]:
+    acc: dict[str, list[float]] = defaultdict(list)
+    for k, t in zip(keys, trades, strict=True):
+        acc[k].append(float(t.net_pnl or 0.0))
+    out: dict[str, dict[str, Any]] = {}
+    for k in sorted(acc):
+        v = acc[k]
+        wins = [x for x in v if x > 0]
+        out[k] = {"trades": len(v), "net_pnl": round(sum(v), 2), "expectancy": round(sum(v) / len(v), 2),
+                  "win_rate_pct": round(len(wins) / len(v) * 100, 1)}
+    return out
+
+
+def trade_breakdowns(trades: Sequence[TradeRecord], days: Sequence[date], *,
+                     is_trading_day: Callable[[date], bool],
+                     vix_at_entry: Callable[[TradeRecord], float | None] | None = None,
+                     vix_cuts: tuple[float, float] | None = None) -> dict[str, Any]:
+    """Closed trades by entry weekday, days to expiry and (when a VIX source and TRAINING tercile cuts are given)
+    VIX tercile, plus the depth and duration of the daily-P&L drawdowns over ``days``."""
+    closed = [t for t in trades if t.status.value == "CLOSED" and t.net_pnl is not None and t.entry_time is not None]
+    by_day: dict[date, float] = defaultdict(float)
+    for t in closed:
+        if t.exit_time is not None:
+            by_day[t.exit_time.date()] += float(t.net_pnl or 0.0)
+    out: dict[str, Any] = {
+        "drawdown": drawdown_duration([by_day.get(d, 0.0) for d in days]),
+        "by_weekday": _group([WEEKDAYS[t.entry_time.weekday()] for t in closed if t.entry_time], closed),
+        "by_dte": _group([_dte_key(_dte(t, is_trading_day)) for t in closed], closed),
+    }
+    if vix_at_entry is not None and vix_cuts is not None:
+        lo, hi = vix_cuts
+
+        def tercile(t: TradeRecord) -> str:
+            v = vix_at_entry(t)
+            return "n/a" if v is None else ("LOW" if v <= lo else ("MID" if v <= hi else "HIGH"))
+
+        out["vix_cuts"] = [lo, hi]
+        out["by_vix_tercile"] = _group([tercile(t) for t in closed], closed)
+    return out
 
 
 # --------------------------------------------------------------------------- #
