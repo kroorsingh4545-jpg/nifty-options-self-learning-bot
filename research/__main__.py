@@ -29,6 +29,8 @@ so may ``chain-schedule`` (about 5 calls per scheduled time);
     orb-direction      how often historical ORB signals moved their own way after 30 and 60 minutes (D7)
     vwap-study         Study S1: VWAP+EMA on history (INDEX PROXY, ESTIMATED options), calibration; JSON stored
     orb-study          ORB study E1: Groww ORB replication, our exit vs theirs, ESTIMATED option structures; JSON stored
+    day-filter-study   Study S7: no-trade day filter (train 2022-24, test 2025-26) + ORB false breakouts; JSON stored
+    day-gate --day D   Study S7 shadow gate: ALLOW / SKIP per strategy for one stored session (never blocks a trade)
     calendar           derived session calendar + weekly expiries for a year
     forecast           build forecast (before each session) and outcome rows from stored history
     report [--json]    forecast-vs-reality and volatility report (markdown, or JSON); JSON also stored
@@ -44,12 +46,14 @@ from __future__ import annotations
 
 import argparse
 import asyncio
+import bisect
 import json
+import math
 import sqlite3
 import sys
 import time as clock
 from collections.abc import Awaitable, Callable, Sequence
-from dataclasses import replace
+from dataclasses import dataclass, replace
 from datetime import date, datetime, time, timedelta
 from pathlib import Path
 from typing import Any
@@ -72,6 +76,18 @@ from research.collect.history import BulkDownloadBlockedError, download_daily, d
 from research.collect.pcr_oi import PcrOiRefusedError, PcrOiSummary, download_pcr_oi, import_saved
 from research.collect.quotes import summarize_recorded_quotes
 from research.config import BlockedWindow, ForecastSection, ResearchConfig, load_research_config
+from research.day_filter.conditions import TERCILE_CONDITIONS, Cuts, DayFeatures, day_features, minutes_of, tercile_cuts
+from research.day_filter.conditions import buckets as day_buckets
+from research.day_filter.false_breakouts import HORIZONS as FB_HORIZONS
+from research.day_filter.false_breakouts import Breakout, back_inside, history_report, recorded_report
+from research.day_filter.gate import FilterSpec
+from research.day_filter.gate import decide as decide_gate
+from research.day_filter.gate import render as render_gate
+from research.day_filter.registration import CONDITIONS as S7_CONDITIONS
+from research.day_filter.registration import STUDY_S7, STUDY_S7_V1, TRAIN_YEARS
+from research.day_filter.study import TradeRow
+from research.day_filter.study import render_text as render_day_filter
+from research.day_filter.study import run as run_day_filter
 from research.decision.bias import VarianceBias
 from research.decision.evaluate import evaluate as evaluate_engine
 from research.decision.evaluate import render_text as render_engine
@@ -85,9 +101,10 @@ from research.forecast.intraday import render_text as render_intraday
 from research.forecast.intraday import study as intraday_study
 from research.forecast.intraday import windows as intraday_windows
 from research.forecast.run import run_build
-from research.orb_study.data import data_check, exclusion_reason, make_session
-from research.orb_study.options import Fills, Market
+from research.orb_study.data import LAST_BAR, Session, bar_close, data_check, exclusion_reason, make_session
+from research.orb_study.options import Fills, Market, Pricer, our_exit_long
 from research.orb_study.registration import STUDY_E1
+from research.orb_study.setups import our_entries
 from research.orb_study.study import Limits
 from research.orb_study.study import render_text as render_orb_study
 from research.orb_study.study import run as run_orb_study
@@ -129,9 +146,11 @@ from research.trading_readonly import (
     signal_rows,
 )
 from research.vwap_study.calibrate import Key, candle_end_of_entry, compare
+from research.vwap_study.exits import BOT as S1_BOT_EXIT
+from research.vwap_study.exits import simulate as s1_simulate
 from research.vwap_study.registration import STUDY_S1
 from research.vwap_study.signals import Candle5, VwapEmaRule, five_minute_candles, vwap_ema_signals
-from research.vwap_study.study import Gate
+from research.vwap_study.study import Gate, entry_of
 from research.vwap_study.study import render_text as render_vwap_study
 from research.vwap_study.study import run as run_vwap_study
 
@@ -237,6 +256,12 @@ def _parser() -> argparse.ArgumentParser:
     orb.add_argument("--json", action="store_true", help="print JSON instead of text")
     orb.add_argument("--posthoc-ignore-stray-bars", action="store_true",
                      help="POST-HOC sensitivity: drop 1-minute bars outside 09:15-15:29 before the session rule")
+    dfs = sub.add_parser("day-filter-study")
+    dfs.add_argument("--json", action="store_true", help="print JSON instead of text")
+    dfs.add_argument("--registered-v1", action="store_true",
+                     help="reproduce the s7.v1 run (its broader expiry correction); stored as s7_day_filter_study_v1")
+    gate = sub.add_parser("day-gate")
+    gate.add_argument("--day", type=date.fromisoformat, required=True, help="a session stored in the research store")
     sub.add_parser("forecast")
     sub.add_parser("report").add_argument("--json", action="store_true", help="print JSON instead of markdown")
     c = sub.add_parser("calendar")
@@ -922,6 +947,257 @@ def _vwap_study(args: argparse.Namespace, cfg: BotConfig, rcfg: ResearchConfig, 
     return 0
 
 
+@dataclass
+class _S7Inputs:
+    """Everything study S7 needs from the stores (research store; trading database read-only only for step 2)."""
+
+    used: list[date]
+    sessions: dict[date, Session]
+    day_bars: dict[date, dict[time, tuple[float, float, float, float]]]
+    features: dict[date, DayFeatures]
+    cuts: Cuts
+    buckets: dict[date, dict[str, str | None]]
+    mk: Market
+    expiry_corrections: list[str]
+    check: dict[str, Any]
+
+
+def _s7_inputs(cfg: BotConfig, rcfg: ResearchConfig, store: ResearchStore, *,
+               v1_expiry_rule: bool = False) -> _S7Inputs | None:
+    """Sessions, close-checked previous closes, the corrected expiry calendar, day features and the training cuts.
+    ``v1_expiry_rule`` reproduces the s7.v1 run (every excluded session moved its expiry; see the amendment)."""
+    nkey, vkey = rcfg.instruments.nifty_index_key, rcfg.instruments.india_vix_key
+    day_bars = _index_minutes(store, nkey, None, None)
+    vix_bars = {dd: {t: b[3] for t, b in bars.items()} for dd, bars in _index_minutes(store, vkey, None, None).items()}
+    if not day_bars:
+        return None
+    d = STUDY_S7["data"]
+    min_bars = int(STUDY_E1["data"]["session"]["min_bars"])
+    assert "370" in d["session_rule"]
+    all_sessions = store.daily_sessions(nkey)
+    cal = SessionCalendar.from_sessions(all_sessions, configured_holidays=cfg.settings.market_session.holidays)
+    used = [day for day in sorted(day_bars) if exclusion_reason(day_bars[day], min_bars=min_bars) is None]
+    used_set = set(used)
+    first, last = min(day_bars), max(day_bars)
+    hol = [h for y in range(first.year, last.year + 1) for h in cal.holidays_in(y) if first <= h <= last]
+    check = data_check(day_bars, vix_bars, min_bars=min_bars, weekday_holidays=hol)
+    # daily closes ONLY through the daily-close check (a flagged close never reaches this study)
+    nd = _nifty_daily(store, nkey, rcfg.forecast)
+    closes = sorted((dd, float(c)) for dd, c in zip(nd["session_date"], nd["c"], strict=True))
+    vd = pd.read_sql("SELECT session_date, close FROM daily_candles WHERE instrument_key = ? AND complete = 1"
+                     " ORDER BY session_date", store.con, params=(vkey,))
+    vix_close = sorted((date.fromisoformat(str(x)), float(c)) for x, c in zip(vd["session_date"], vd["close"],
+                                                                               strict=True))
+
+    def before(series: list[tuple[date, float]], day: date) -> float | None:
+        i = bisect.bisect_left(series, (day, -math.inf))
+        return series[i - 1][1] if i else None
+
+    raw = sorted(e.expiry for e in weekly_expiries(all_sessions[0], last + timedelta(days=14),
+                                                   rcfg.weekly_expiry_rules, cal,
+                                                   observed=store.observed_expiries(nkey)))
+    expiries, corrections = [], []
+    def short(day: date) -> bool:  # fewer than min_bars bars inside 09:15-15:29 (Muhurat), not a stray bar
+        return sum(1 for t in day_bars[day] if time(9, 15) <= t <= time(15, 29)) < min_bars
+
+    for e in raw:  # s7.v2: an expiry on a SHORT session (Muhurat) moves to the previous full session
+        if e in day_bars and e not in used_set and (v1_expiry_rule or short(e)):
+            prev = [x for x in used if x < e][-1:]
+            if prev:
+                corrections.append(f"{e} -> {prev[0]} ({exclusion_reason(day_bars[e], min_bars=min_bars)})")
+                expiries.append(prev[0])
+                continue
+        expiries.append(e)
+    expiries = sorted(set(expiries))
+    exp_set = set(expiries)
+    v = rcfg.volatility
+    shares = trailing_overnight_shares(nd, lookback=v.overnight_lookback_sessions,
+                                       reliable_from=rcfg.forecast.reliable_open_from,
+                                       default=v.default_overnight_share)
+
+    def expiry_of(day: date) -> date | None:
+        return next((e for e in expiries if e >= day), None)
+
+    def share(day: date) -> float:
+        return shares.get(day, v.default_overnight_share)
+
+    def weights(day: date, expiry: date) -> list[float]:
+        return gap_weights(day, expiry, cal.is_trading_day, weekend_gap_weight(v.weekend_variance_multiple,
+                                                                                share(day)))
+
+    orb = cfg.strategies.strategies["orb_options"]
+    mk = Market(expiry_of=expiry_of, gap_weights=weights, overnight_share=share, r=v.risk_free_rate,
+                q=v.dividend_yield, strike_step=orb.strike_selection.strike_step)
+    settings = sample_settings(cfg, rcfg)
+    sessions: dict[date, Session] = {}
+    features: dict[date, DayFeatures] = {}
+    for day in used:
+        pv = before(vix_close, day)
+        s = make_session(day, day_bars[day], vix_bars.get(day), pv)
+        sessions[day] = s
+        features[day] = day_features(s, before(closes, day), pv, is_expiry=day in exp_set, settings=settings)
+    train = [features[x] for x in used if x.year in TRAIN_YEARS]
+    terc = {c: tercile_cuts([f.value(c) for f in train]) for c in TERCILE_CONDITIONS}
+    pcut: Cutoffs | None = fit_pulse([f.pulse_features for f in train if f.pulse_features],
+                                     min_train=rcfg.regime.min_train)
+    cuts = Cuts(terc, pcut)
+    return _S7Inputs(used, sessions, day_bars, features, cuts, {x: day_buckets(features[x], cuts) for x in used},
+                     mk, corrections, check)
+
+
+def _s7_recorded(cfg: BotConfig, rcfg: ResearchConfig, store: ResearchStore,
+                 strength_cuts: Sequence[float] | None) -> dict[str, Any]:
+    """Step 2 on recorded data: orb_options signals since 12 Nov 2026 on the bot's NIFTY 1-minute candles
+    (trading database, read-only), and shadow variant B / D2 ORB outcomes so far (research store)."""
+    nkey = rcfg.instruments.nifty_index_key
+    try:
+        trading = open_trading_db_readonly(cfg.database_path)
+    except TradingDbUnavailableError as exc:
+        return {"error": str(exc)}
+    try:
+        sigs = trading.execute("SELECT candle_end, option_type, underlying_price FROM signals"
+                               " WHERE strategy_id = 'orb_options' ORDER BY candle_end").fetchall()
+        days = sorted({datetime.fromisoformat(str(r["candle_end"])).date() for r in sigs})
+        bars: dict[date, dict[time, tuple[float, float, float]]] = {}
+        for dd in days:
+            lo_, hi_ = datetime.combine(dd, time(0, 0)).isoformat(), datetime.combine(dd, time(23, 59)).isoformat()
+            for r in trading.execute("SELECT start_time, high, low, close FROM candles WHERE instrument_key = ? AND"
+                                     " timeframe_minutes = 1 AND substr(start_time, 1, 16) >= ? AND"
+                                     " substr(start_time, 1, 16) <= ? ORDER BY start_time",
+                                     (nkey, lo_[:16], hi_[:16])):
+                t = datetime.fromisoformat(str(r["start_time"]))
+                bars.setdefault(dd, {})[t.time().replace(second=0, microsecond=0, tzinfo=None)] = (
+                    float(r["high"]), float(r["low"]), float(r["close"]))
+    finally:
+        trading.close()
+    rows: list[Breakout] = []
+    skipped: list[str] = []
+    for r in sigs:
+        end = datetime.fromisoformat(str(r["candle_end"]))
+        dd, b = end.date(), bars.get(end.date(), {})
+        rng = [b.get((datetime.combine(dd, time(9, 15)) + timedelta(minutes=k)).time()) for k in range(15)]
+        if any(x is None for x in rng):
+            skipped.append(f"{end:%Y-%m-%d %H:%M} incomplete 09:15-09:29 range in the recorded candles")
+            continue
+        full = [x for x in rng if x is not None]
+        hi, lo = max(x[0] for x in full), min(x[1] for x in full)
+        last = b.get((end - timedelta(minutes=1)).time().replace(tzinfo=None))
+        close = float(last[2]) if last else float(r["underlying_price"])
+        fb = {}
+        for h in FB_HORIZONS:
+            cl = [b.get((end + timedelta(minutes=k)).time().replace(tzinfo=None)) for k in range(h)]
+            fb[h] = back_inside([x[2] if x else math.nan for x in cl], hi, lo)
+        rows.append(Breakout(dd, 1 if str(r["option_type"]) == "CE" else -1, close, hi, lo, fb))
+    rep = recorded_report(rows, strength_cuts)
+    rep["skipped"] = skipped
+    vb = store.con.execute("SELECT day, status, before_registration, net FROM shadow_variants WHERE variant ="
+                           " 'B_RETEST30_LONG_ATM' ORDER BY day").fetchall()
+    d2 = store.con.execute("SELECT substr(candle_end, 1, 10) AS day, status, net FROM shadow_outcomes WHERE"
+                           " strategy_id = 'orb_options' ORDER BY candle_end").fetchall()
+
+    def tot(xs: list[Any]) -> dict[str, Any]:
+        filled = [float(x["net"]) for x in xs if str(x["status"]) == "FILLED" and x["net"] is not None]
+        return {"rows": len(xs), "filled": len(filled), "net_total": round(sum(filled), 2),
+                "mean_net": round(sum(filled) / len(filled), 2) if filled else None,
+                "first_day": str(xs[0]["day"]) if xs else None, "last_day": str(xs[-1]["day"]) if xs else None}
+
+    rep["variant_b"] = {**tot(list(vb)), "before_registration": sum(1 for x in vb if x["before_registration"]),
+                        "rows_by_day": [{"day": str(x["day"]), "status": str(x["status"]), "net": x["net"]}
+                                        for x in vb]}
+    rep["d2_orb"] = tot(list(d2))
+    return rep
+
+
+def _s7_trades(cfg: BotConfig, rcfg: ResearchConfig, inp: _S7Inputs) -> tuple[list[TradeRow], list[Breakout],
+                                                                               dict[str, Any]]:
+    """E1 ORB (H4) and S1 VWAP+EMA (H1 b) trades, reused unchanged; every ORB entry as a breakout too."""
+    tick = rcfg.shadow.option_tick_size
+    lot = int(STUDY_S7["data"]["lot_size"])
+    fills = orb_study_fills(cfg, tick, lot)
+    rules = shadow_rules(cfg, tick)
+    orb_rule = sample_settings(cfg, rcfg).orb
+    rows: list[TradeRow] = []
+    breaks: list[Breakout] = []
+    refused: dict[str, dict[str, int]] = {"ORB": {}, "VWAP_EMA": {}}
+
+    def refuse(s: str, why: str) -> None:
+        refused[s][why] = refused[s].get(why, 0) + 1
+
+    for day in inp.used:
+        s = inp.sessions[day]
+        for e in our_entries(s, orb_rule, IST):
+            fb = {h: back_inside([float(x) for x in s.c[e.m + 1:min(e.m + h, LAST_BAR) + 1]], e.hi, e.lo)
+                  for h in FB_HORIZONS}
+            p = Pricer(s, e.m, inp.mk)
+            t = our_exit_long(s, e, p, fills, rules["orb_options"]) if p.ok else "NO_PRICER"
+            if isinstance(t, str):
+                refuse("ORB", t)
+            else:
+                rows.append(TradeRow("ORB", day, minutes_of(bar_close(e.m)), float(t.net)))
+            breaks.append(Breakout(day, e.direction, e.spot, e.hi, e.lo, fb, inp.buckets[day].get("C1_GAP"),
+                                   None if isinstance(t, str) else float(t.net)))
+    signals = vwap_ema_signals(_proxy_candles(inp.day_bars, inp.used), vwap_rule(cfg, volume_filter=False))
+    for g in signals:
+        s = inp.sessions[g.day]
+        e = entry_of(g, s)
+        p = Pricer(s, e.m, inp.mk)
+        t = s1_simulate(s, e, p, fills, rules["vwap_ema"], S1_BOT_EXIT) if p.ok else "NO_PRICER"
+        if isinstance(t, str):
+            refuse("VWAP_EMA", t)
+        else:
+            rows.append(TradeRow("VWAP_EMA", g.day, minutes_of(bar_close(e.m)), float(t.net)))
+    return rows, breaks, refused
+
+
+def _day_filter_study(args: argparse.Namespace, cfg: BotConfig, rcfg: ResearchConfig, store: ResearchStore) -> int:
+    """Study S7 (design STUDY_S7 s7.v1): bucket tables, filter choice on 2022-2024, one test on 2025-2026, ORB
+    false breakouts on history and on the recorded signals."""
+    v1 = bool(getattr(args, "registered_v1", False))
+    inp = _s7_inputs(cfg, rcfg, store, v1_expiry_rule=v1)
+    if inp is None:
+        print("no NIFTY 1-minute history yet: run `python -m research history` first")
+        return 1
+    rows, breaks, refused = _s7_trades(cfg, rcfg, inp)
+    cuts = {"terciles_train": {c: [round(x, 5) for x in v] for c, v in inp.cuts.terciles.items()},
+            "pulse_train_samples": inp.cuts.pulse.n_train if inp.cuts.pulse else None}
+    rep = run_day_filter(rows, inp.buckets, cuts=cuts, data=inp.check,
+                         version=STUDY_S7_V1["version"] if v1 else STUDY_S7["version"])
+    rep["refused"] = refused
+    rep["expiry_corrections"] = inp.expiry_corrections
+    flagged = close_flags(store, rcfg.instruments.nifty_index_key, rcfg.forecast)
+    rep["flagged_daily_closes_not_used"] = [f.line() for f in flagged.values()]
+    rep["bucket_days"] = {c: {b or "UNKNOWN": sum(1 for x in inp.buckets.values() if x.get(c) == b)
+                              for b in (*bs, None)} for c, (_, bs) in S7_CONDITIONS.items()}
+    fb = history_report(breaks)
+    rep["false_breakouts_history"] = fb
+    rep["false_breakouts_recorded"] = _s7_recorded(cfg, rcfg, store, fb.get("strength_cuts_train"))
+    body = json.dumps(rep, indent=1, default=str)
+    store.save_report("s7_day_filter_study_v1" if v1 else "s7_day_filter_study", body)
+    print(body if args.json else "\n".join(render_day_filter(rep)))
+    return 0
+
+
+def _day_gate(args: argparse.Namespace, cfg: BotConfig, rcfg: ResearchConfig, store: ResearchStore) -> int:
+    """S7 shadow gate for one stored session, with the filters chosen by the stored s7_day_filter_study report."""
+    body = store.latest_report("s7_day_filter_study")
+    if body is None:
+        print("no s7_day_filter_study report yet: run `python -m research day-filter-study` first")
+        return 1
+    chosen = json.loads(body).get("chosen", {})
+    filters = []
+    for strategy, name in chosen.items():
+        if name:  # "SKIP <strategy> when <cond> = <bucket>"
+            cond, bucket = name.split(" when ", 1)[1].split(" = ")
+            filters.append(FilterSpec(strategy, cond, bucket))
+    inp = _s7_inputs(cfg, rcfg, store)
+    if inp is None or args.day not in inp.buckets:
+        print(f"{args.day} is not a full session in the research store")
+        return 1
+    b = inp.buckets[args.day]
+    print("\n".join(render_gate(args.day, decide_gate(args.day, b, filters), b)))
+    return 0
+
+
 def _regime_context(cfg: BotConfig, rcfg: ResearchConfig, store: ResearchStore,
                     trading: sqlite3.Connection, history: list[Sample]) -> RegimeContext:
     nkey, vkey = rcfg.instruments.nifty_index_key, rcfg.instruments.india_vix_key
@@ -1081,6 +1357,10 @@ def _dispatch(args: argparse.Namespace, cfg: BotConfig, rcfg: ResearchConfig, st
         return _orb_direction(args, cfg, rcfg, store)
     if cmd == "orb-study":
         return _orb_study(args, cfg, rcfg, store)
+    if cmd == "day-filter-study":
+        return _day_filter_study(args, cfg, rcfg, store)
+    if cmd == "day-gate":
+        return _day_gate(args, cfg, rcfg, store)
     if cmd == "vwap-study":
         return _vwap_study(args, cfg, rcfg, store)
     if cmd == "forecast":
