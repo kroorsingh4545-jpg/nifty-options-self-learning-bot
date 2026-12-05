@@ -42,3 +42,4 @@ dist/
 
 # Claude Code agent worktrees (local only)
 .claude/worktrees/
+data/*.bak*
