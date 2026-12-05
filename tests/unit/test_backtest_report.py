@@ -14,7 +14,15 @@ import pytest
 
 from backtest.__main__ import main
 from backtest.backtester import BacktestResult, run_backtest
-from backtest.metrics import compliance, compliance_status, daily_returns, max_drawdown, performance
+from backtest.metrics import (
+    compliance,
+    compliance_status,
+    daily_returns,
+    drawdown_duration,
+    max_drawdown,
+    performance,
+    trade_breakdowns,
+)
 from backtest.report_generator import SYNTHETIC_BANNER, TRADE_COLUMNS, build_report, render_markdown, write_report
 from backtest.synthetic_data import SyntheticSpec, generate_synthetic_dataset
 from config.loader import load_config
@@ -79,6 +87,27 @@ def test_edge_cases_without_losses_or_trades() -> None:
     assert performance([open_trade], [D1], 100_000.0).trades == 0
 
 
+def test_drawdown_duration_counts_spells_in_trading_days() -> None:
+    # cumulative: 500, -1000 (spell starts), 1500 (recovered: 2 days), 1000 (open at the end: 1 day)
+    d = drawdown_duration([500.0, -1500.0, 2500.0, -500.0])
+    assert d["max_drawdown"] == 1500.0 and d["deepest_spell_days"] == 2
+    assert d["spells"] == 2 and d["longest_days"] == 2 and d["underwater_at_end_days"] == 1
+    assert drawdown_duration([])["spells"] == 0
+
+
+def test_trade_breakdowns_by_weekday_dte_and_vix() -> None:
+    # D1 Mon 7 Sep 2026, D3 Wed 9 Sep; expiry = the entry day in ``trade`` -> 0 DTE; one 1-DTE trade
+    one_dte = trade(7, D1, 300.0).model_copy(update={"expiry": D2})
+    trades = [*TRADES, one_dte]
+    b = trade_breakdowns(trades, [D1, D2, D3], is_trading_day=CFG.settings.market_session.is_trading_day)
+    assert b["by_weekday"]["Mon"]["trades"] == 3 and b["by_weekday"]["Tue"]["net_pnl"] == -1500.0
+    assert b["by_dte"]["0"]["trades"] == 4 and b["by_dte"]["1"]["net_pnl"] == 300.0
+    assert b["drawdown"]["max_drawdown"] == 1500.0 and "by_vix_tercile" not in b
+    v = trade_breakdowns(trades, [D1, D2, D3], is_trading_day=CFG.settings.market_session.is_trading_day,
+                         vix_at_entry=lambda t: 12.0 if t.id == 1 else 20.0, vix_cuts=(13.0, 18.0))
+    assert v["by_vix_tercile"]["LOW"]["trades"] == 1 and v["by_vix_tercile"]["HIGH"]["trades"] == 4
+
+
 def test_compliance_flags_breaches_and_overshoots() -> None:
     late = trade(5, D1, -100.0, entry=time(14, 50))  # after the 14:45 cutoff and outside the ORB window
     gap = trade(6, D2, -2600.0)  # lost more than the 2,000 per-trade budget
@@ -128,8 +157,10 @@ def test_report_contains_every_required_metric(result: BacktestResult, tmp_path:
     md = render_markdown(report)
     assert SYNTHETIC_BANNER in md
     for section in ("## Summary", "## Cost impact", "## Risk compliance", "## Signal pipeline", "## Daily net P&L",
-                    "## Trades", "## Assumptions"):
+                    "## Trades", "## Assumptions", "## Drawdown duration and breakdowns"):
         assert section in md
+    assert set(report.breakdowns) == {"total", "orb_options", "vwap_ema"}
+    assert {"drawdown", "by_weekday", "by_dte"} <= set(report.breakdowns["total"])
     paths = write_report(report, tmp_path / "out")
     assert json.loads(paths["json"].read_text(encoding="utf-8"))["summary"]["trades"] == report.summary["trades"]
     rows = paths["trades"].read_text(encoding="utf-8").splitlines()

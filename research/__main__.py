@@ -32,6 +32,8 @@ so may ``chain-schedule`` (about 5 calls per scheduled time);
     day-filter-study   Study S7: no-trade day filter (train 2022-24, test 2025-26) + ORB false breakouts; JSON stored
     day-gate --day D   Study S7 shadow gate: ALLOW / SKIP per strategy for one stored session (never blocks a trade)
     breakout-strength-study  Study S8: weak vs strong ORB breakouts (train 2022-24, test 2025-26); JSON stored
+    pricer-check       Study T1: the research option pricer vs archived option mids by DTE / moneyness; JSON stored
+    mc-drawdown        Study T2: Monte Carlo drawdowns of assumed premium-selling shapes (synthetic); JSON stored
     calendar           derived session calendar + weekly expiries for a year
     forecast           build forecast (before each session) and outcome rows from stored history
     report [--json]    forecast-vs-reality and volatility report (markdown, or JSON); JSON also stored
@@ -105,13 +107,35 @@ from research.forecast.intraday import render_text as render_intraday
 from research.forecast.intraday import study as intraday_study
 from research.forecast.intraday import windows as intraday_windows
 from research.forecast.run import run_build
-from research.orb_study.data import LAST_BAR, Session, bar_close, data_check, exclusion_reason, make_session
+from research.montecarlo.simulate import render as render_mc
+from research.montecarlo.simulate import run as run_mc
+from research.orb_study.data import (
+    LAST_BAR,
+    Session,
+    bar_close,
+    bar_index,
+    bar_start,
+    data_check,
+    exclusion_reason,
+    make_session,
+)
 from research.orb_study.options import Fills, Market, Pricer, our_exit_long
 from research.orb_study.registration import STUDY_E1
 from research.orb_study.setups import our_entries
 from research.orb_study.study import Limits
 from research.orb_study.study import render_text as render_orb_study
 from research.orb_study.study import run as run_orb_study
+from research.pricer_check.registration import CHECKPOINTS as T1_CHECKPOINTS
+from research.pricer_check.registration import FIRST_SESSION as T1_FIRST
+from research.pricer_check.registration import LAST_SESSION as T1_LAST
+from research.pricer_check.registration import OPTION_QUOTE_MAX_AGE_S as T1_OPTION_AGE
+from research.pricer_check.registration import SPOT_MAX_AGE_S as T1_SPOT_AGE
+from research.pricer_check.registration import VIX_MAX_AGE_S as T1_VIX_AGE
+from research.pricer_check.study import Sample as PricerSample
+from research.pricer_check.study import atm_strike, quote_ok
+from research.pricer_check.study import moneyness as t1_moneyness
+from research.pricer_check.study import render as render_pricer_check
+from research.pricer_check.study import run as run_pricer_check
 from research.regime.orb import OrbRule
 from research.regime.pulse import Cutoffs
 from research.regime.pulse import fit as fit_pulse
@@ -266,6 +290,8 @@ def _parser() -> argparse.ArgumentParser:
                      help="reproduce the s7.v1 run (its broader expiry correction); stored as s7_day_filter_study_v1")
     sub.add_parser("breakout-strength-study").add_argument("--json", action="store_true",
                                                            help="print JSON instead of text")
+    sub.add_parser("mc-drawdown").add_argument("--json", action="store_true", help="print JSON instead of text")
+    sub.add_parser("pricer-check").add_argument("--json", action="store_true", help="print JSON instead of text")
     gate = sub.add_parser("day-gate")
     gate.add_argument("--day", type=date.fromisoformat, required=True, help="a session stored in the research store")
     sub.add_parser("forecast")
@@ -1217,6 +1243,114 @@ def _breakout_strength_study(args: argparse.Namespace, cfg: BotConfig, rcfg: Res
     return 0
 
 
+def _fixed_expiry(expiry: date) -> Callable[[date], date | None]:
+    """``Market.expiry_of`` for one contract: always its own expiry."""
+    def of(_day: date) -> date | None:
+        return expiry
+    return of
+
+
+def _pricer_check(args: argparse.Namespace, cfg: BotConfig, rcfg: ResearchConfig, store: ResearchStore) -> int:
+    """Study T1 (design STUDY_T1 t1.v1): the E1 pricer, composed as in ``orb-study``, vs archived option mids."""
+    nkey, vkey = rcfg.instruments.nifty_index_key, rcfg.instruments.india_vix_key
+    sessions = store.daily_sessions(nkey)
+    if not sessions:
+        print("no NIFTY daily history yet: run `python -m research history` first")
+        return 1
+    cal = SessionCalendar.from_sessions(sessions, configured_holidays=cfg.settings.market_session.holidays)
+    v = rcfg.volatility
+    shares = trailing_overnight_shares(_nifty_daily(store, nkey, rcfg.forecast),
+                                       lookback=v.overnight_lookback_sessions,
+                                       reliable_from=rcfg.forecast.reliable_open_from,
+                                       default=v.default_overnight_share)
+
+    def share(day: date) -> float:
+        return shares.get(day, v.default_overnight_share)
+
+    def weights(day: date, expiry: date) -> list[float]:
+        return gap_weights(day, expiry, cal.is_trading_day, weekend_gap_weight(v.weekend_variance_multiple,
+                                                                                share(day)))
+
+    strike_step = cfg.strategies.strategies["orb_options"].strike_selection.strike_step
+    contracts = _option_contracts(store, nkey)
+    days = sorted(d for d in store.archived_days("OPT") if T1_FIRST <= d <= T1_LAST)
+    skipped: dict[str, int] = {}
+
+    def skip(why: str) -> None:
+        skipped[why] = skipped.get(why, 0) + 1
+
+    samples: list[PricerSample] = []
+    for day in days:
+        first = store.last_archived_quote(nkey, _ms(datetime.combine(day, time(15, 30), tzinfo=IST)), kind="MKT",
+                                          max_age_ms=8 * 3600 * 1000)
+        if first is None:
+            skip("session without archived NIFTY quotes")
+            continue
+        ref = float(first["ltp"])
+        lo_ms = _ms(datetime.combine(day, time(9, 0), tzinfo=IST))
+        hi_ms = _ms(datetime.combine(day, time(15, 35), tzinfo=IST))
+        recorded: dict[str, tuple[Contract, list[int], list[Any]]] = {}
+        for c in contracts:
+            if day <= c.expiry <= day + timedelta(days=21) and abs(c.strike - ref) <= 1500:
+                rows = store.archived_quotes(c.instrument_key, lo_ms, hi_ms)
+                if rows:
+                    recorded[c.instrument_key] = (c, [int(r["received_ms"]) for r in rows], rows)
+        for cp in T1_CHECKPOINTS:
+            ms = _ms(datetime.combine(day, cp, tzinfo=IST))
+            sq = store.last_archived_quote(nkey, ms, kind="MKT", max_age_ms=T1_SPOT_AGE * 1000)
+            vq = store.last_archived_quote(vkey, ms, kind="MKT", max_age_ms=T1_VIX_AGE * 1000)
+            if sq is None or vq is None or not vq["ltp"]:
+                skip("checkpoint without a fresh NIFTY / VIX quote")
+                continue
+            spot, vix = float(sq["ltp"]), float(vq["ltp"])
+            m0 = bar_index(cp) - 1
+            at_cp: list[tuple[Contract, Any]] = []
+            for c, times, rows in recorded.values():
+                i = bisect.bisect_right(times, ms) - 1
+                if i >= 0 and times[i] >= ms - T1_OPTION_AGE * 1000:
+                    at_cp.append((c, rows[i]))
+            atm = {(e, t): atm_strike([c.strike for c, _ in at_cp if c.expiry == e and c.option_type == t], spot)
+                   for e in {c.expiry for c, _ in at_cp} for t in ("CE", "PE")}
+            pricers: dict[date, Pricer] = {}
+            for c, row in at_cp:
+                bid, ask = row["bid"], row["ask"]
+                if not quote_ok(bid, ask):
+                    skip("option quote filter")
+                    continue
+                if c.expiry not in pricers:
+                    mk = Market(expiry_of=_fixed_expiry(c.expiry), gap_weights=weights, overnight_share=share,
+                                r=v.risk_free_rate, q=v.dividend_yield, strike_step=strike_step)
+                    pricers[c.expiry] = Pricer(make_session(day, {}, {bar_start(m0): vix}), m0, mk)
+                p = pricers[c.expiry]
+                call = c.option_type == "CE"
+                model = p.value(m0, spot, c.strike, call) if p.ok else 0.0
+                if not p.ok or model <= 0:
+                    skip("no model price")
+                    continue
+                delta = float(row["delta"]) if row["delta"] is not None else None
+                samples.append(PricerSample(day, cp, c.expiry, p.dte, c.strike, call, spot, vix, float(bid),
+                                            float(ask), delta, model, p.v0, p.years0, v.risk_free_rate,
+                                            v.dividend_yield,
+                                            t1_moneyness(call, c.strike, atm[(c.expiry, c.option_type)], delta)))
+    if not samples:
+        print("no samples: run `python -m research archive-quotes` first")
+        return 1
+    rep = run_pricer_check(samples, data={"sessions_considered": [d.isoformat() for d in days], "skipped": skipped})
+    body = json.dumps(rep, indent=1, default=str)
+    store.save_report("t1_pricer_check", body)
+    print(body if args.json else "\n".join(render_pricer_check(rep)))
+    return 0
+
+
+def _mc_drawdown(args: argparse.Namespace, store: ResearchStore) -> int:
+    """Study T2 (design STUDY_T2 t2.v1): one-year drawdowns of assumed premium-selling shapes. Synthetic only."""
+    rep = run_mc(progress=lambda m: print(m, file=sys.stderr, flush=True))
+    body = json.dumps(rep, indent=1, default=str)
+    store.save_report("t2_montecarlo_drawdown", body)
+    print(body if args.json else "\n".join(render_mc(rep)))
+    return 0
+
+
 def _day_gate(args: argparse.Namespace, cfg: BotConfig, rcfg: ResearchConfig, store: ResearchStore) -> int:
     """S7 shadow gate for one stored session, with the filters chosen by the stored s7_day_filter_study report."""
     body = store.latest_report("s7_day_filter_study")
@@ -1401,6 +1535,10 @@ def _dispatch(args: argparse.Namespace, cfg: BotConfig, rcfg: ResearchConfig, st
         return _day_filter_study(args, cfg, rcfg, store)
     if cmd == "breakout-strength-study":
         return _breakout_strength_study(args, cfg, rcfg, store)
+    if cmd == "mc-drawdown":
+        return _mc_drawdown(args, store)
+    if cmd == "pricer-check":
+        return _pricer_check(args, cfg, rcfg, store)
     if cmd == "day-gate":
         return _day_gate(args, cfg, rcfg, store)
     if cmd == "vwap-study":

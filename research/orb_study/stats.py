@@ -78,6 +78,104 @@ def summary(days: Sequence[date], values: Sequence[float]) -> dict[str, Any]:
     return out
 
 
+def drawdown_spells(day_sums: np.ndarray) -> dict[str, Any]:
+    """Depth AND duration of the equity drawdowns of a daily P&L series (one entry per session, oldest first).
+
+    A spell starts on the first session below the running peak and ends on the session that regains the peak
+    (counted in the spell); a spell still open at the end runs to the last session. Durations are in sessions.
+    ``max_drawdown`` equals ``max_drawdown(day_sums)``."""
+    v = np.asarray(day_sums, dtype=float)
+    out: dict[str, Any] = {"max_drawdown": 0.0, "longest_days": 0, "deepest_spell_days": 0, "spells": 0,
+                           "underwater_at_end_days": 0}
+    if not v.size:
+        return out
+    cum = np.cumsum(v)
+    peak = 0.0
+    start: int | None = None
+    depth = 0.0
+    spells: list[tuple[int, float]] = []  # (length, depth)
+    for i, x in enumerate(cum):
+        if x >= peak - 1e-9:
+            if start is not None:
+                spells.append((i - start + 1, depth))
+                start, depth = None, 0.0
+            peak = max(peak, float(x))
+        else:
+            if start is None:
+                start = i
+            depth = max(depth, peak - float(x))
+    if start is not None:
+        spells.append((len(cum) - start, depth))
+        out["underwater_at_end_days"] = len(cum) - start
+    if spells:
+        deepest = max(spells, key=lambda s: (s[1], s[0]))
+        out.update(max_drawdown=_r(deepest[1]), longest_days=max(s[0] for s in spells),
+                   deepest_spell_days=deepest[0], spells=len(spells))
+    return out
+
+
+WEEKDAYS = ("Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun")
+
+
+def weekday_key(d: date) -> str:
+    return WEEKDAYS[d.weekday()]
+
+
+def dte_key(dte: int | None) -> str:
+    """Days-to-expiry bucket: 0, 1, 2, 3, 4+ (trading sessions to the expiry); 'n/a' when unknown."""
+    if dte is None or dte < 0:
+        return "n/a"
+    return str(dte) if dte < 4 else "4+"
+
+
+def tercile_cuts(values: Sequence[float]) -> tuple[float, float]:
+    """The 1/3 and 2/3 quantiles: fit them on TRAINING data only and reuse them on the test data."""
+    v = np.asarray([x for x in values if x is not None and math.isfinite(x)], dtype=float)
+    if not v.size:
+        raise ValueError("no finite values to cut")
+    return float(np.quantile(v, 1 / 3)), float(np.quantile(v, 2 / 3))
+
+
+def tercile_key(x: float | None, cuts: tuple[float, float]) -> str:
+    if x is None or not math.isfinite(x):
+        return "n/a"
+    return "LOW" if x <= cuts[0] else ("MID" if x <= cuts[1] else "HIGH")
+
+
+def grouped(keys: Sequence[str], values: Sequence[float], days: Sequence[date] | None = None) -> dict[str, Any]:
+    """``basic`` per key (with the max drawdown of each group's daily sums when ``days`` is given)."""
+    groups: dict[str, list[int]] = {}
+    for i, k in enumerate(keys):
+        groups.setdefault(k, []).append(i)
+    out: dict[str, Any] = {}
+    for k in sorted(groups):
+        idx = groups[k]
+        row = basic([values[i] for i in idx])
+        if days is not None:
+            _, sums, _ = daily([days[i] for i in idx], [values[i] for i in idx])
+            row["max_drawdown"] = _r(max_drawdown(sums))
+        out[k] = row
+    return out
+
+
+def breakdowns(days: Sequence[date], values: Sequence[float], *, dte: Sequence[int | None] | None = None,
+               vix: Sequence[float | None] | None = None,
+               vix_cuts: tuple[float, float] | None = None) -> dict[str, Any]:
+    """Drawdown depth and duration, then per-weekday, per-DTE and per-VIX-tercile results of per-trade values.
+    ``vix_cuts`` must come from training data (``tercile_cuts``); without it the VIX breakdown is omitted."""
+    if len(days) != len(values):
+        raise ValueError("one day per value")
+    _, sums, _ = daily(days, values)
+    out: dict[str, Any] = {"drawdown": drawdown_spells(sums),
+                           "by_weekday": grouped([weekday_key(d) for d in days], values, days)}
+    if dte is not None:
+        out["by_dte"] = grouped([dte_key(x) for x in dte], values, days)
+    if vix is not None and vix_cuts is not None:
+        out["vix_cuts"] = [_r(vix_cuts[0], 3), _r(vix_cuts[1], 3)]
+        out["by_vix_tercile"] = grouped([tercile_key(x, vix_cuts) for x in vix], values, days)
+    return out
+
+
 def bootstrap_means(days: Sequence[date], values: Sequence[float], *, draws: int = DRAWS,
                     seed: int = SEED) -> np.ndarray:
     """Day-block bootstrap of the mean per trade."""
@@ -123,5 +221,6 @@ def apply_bonferroni(tests: dict[str, dict[str, Any]], alpha: float = 0.05) -> i
     return m
 
 
-__all__ = ["DRAWS", "SEED", "TEST_YEARS", "apply_bonferroni", "basic", "bootstrap_means", "daily", "max_drawdown",
-           "pass_rule", "summary", "top_share"]
+__all__ = ["DRAWS", "SEED", "TEST_YEARS", "WEEKDAYS", "apply_bonferroni", "basic", "bootstrap_means", "breakdowns",
+           "daily", "drawdown_spells", "dte_key", "grouped", "max_drawdown", "pass_rule", "summary", "tercile_cuts",
+           "tercile_key", "top_share", "weekday_key"]
