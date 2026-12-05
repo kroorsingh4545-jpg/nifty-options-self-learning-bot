@@ -1,10 +1,30 @@
-# Study S7: "no-trade day" filter + ORB false breakouts: pre-registration (s7.v1)
+# Study S7: "no-trade day" filter + ORB false breakouts: pre-registration (s7.v1, amended to s7.v2)
 
-Registered: **2026-12-05**, in its own commit, BEFORE any result of the study was computed. Only the data inventory
-(which instruments and date ranges are stored) had been looked at.
-Design: `research/day_filter/registration.py` `STUDY_S7` (version `s7.v1`).
-SHA-256 fingerprint of the design: **`214e792a8bc29cc50bd3def0ff456ccc9282b5719b65e59515fbc58edad6701d`**
-(`tests/unit/test_day_filter_registered.py` fails if the design changes without a new version).
+> **Amendment s7.v2, registered 2026-12-05, AFTER the v1 full run (its result was seen).** Fingerprint of the
+> current design (`STUDY_S7`, version `s7.v2`): **`2f0ebb28b671577b35852bfd89b746d3cff45594e1f0d4c3f613964445922f61`**.
+> The v1 design is kept unchanged in the code as `STUDY_S7_V1` (fingerprint below) and its run is reported.
+>
+> **Only change: the expiry correction applies only to SHORT sessions** (fewer than 370 one-minute bars inside
+> 09:15-15:29), i.e. 21 Oct 2025 (Muhurat only) -> 20 Oct 2025. A session excluded only for a stray bar outside
+> 09:15-15:29 keeps its expiry.
+>
+> **Reason:** the v1 rule ("an expiry on a session excluded by the session rule moves to the previous full session")
+> moved 21 expiries instead of 1. Twenty were full sessions excluded only for one stray bar (09:07 pre-open bars,
+> 24 Mar - 21 Jul 2022; 15:59 post-close bars, 30 Apr and 8 May 2025), and because several excluded sessions came in a
+> row, the 2022 ones were moved as far back as 23 Mar 2022. That made the option estimates and the C5 expiry buckets
+> around those dates wrong. Found by reading the v1 run's list of corrections.
+>
+> **Nothing that selects or tests a filter changes** (conditions, buckets, known-at times, split, selection rule,
+> pass rule, seed). Because v1's 2025-2026 result was already seen, v2 is a data-correctness rerun, not a fresh
+> unseen test; both runs are reported side by side. Reproduce v1 with `day-filter-study --registered-v1`.
+
+## Original registration (s7.v1)
+
+Registered: **2026-12-05**, in its own commit (`293ed1b`), BEFORE any result of the study was computed. Only the
+data inventory (which instruments and date ranges are stored) had been looked at.
+Design: `research/day_filter/registration.py` `STUDY_S7_V1` (version `s7.v1`).
+SHA-256 fingerprint of the v1 design: **`214e792a8bc29cc50bd3def0ff456ccc9282b5719b65e59515fbc58edad6701d`**
+(`tests/unit/test_day_filter_registered.py` fails if a design changes without a new version).
 
 Owner idea 4 Dec 2026. Research only: Upstox data already stored, no Upstox call, no change to the PAPER bot, its
 strategies, risk limits, configuration or existing tests. LIVE is never enabled. Nothing found here goes into the
@@ -26,7 +46,8 @@ fixed points: each is relative to the day's expected move or to what the market 
   reused unchanged (INDEX PROXY signals + `simulate` with the BOT exit). Every signal is its own 1-lot trade,
   rupees per lot after our cost model. **ESTIMATED** option prices (Black-Scholes, India VIX as IV).
 * Expiry calendar as E1 / S1, with one correction: an expiry on a session excluded by the session rule (21 Oct 2025,
-  Muhurat only) moves to the previous full session (20 Oct 2025).
+  Muhurat only) moves to the previous full session (20 Oct 2025). **v2:** only a SHORT session (fewer than 370 bars inside
+  09:15-15:29) moves its expiry; see the amendment above.
 
 **Expected move** EM (points) = previous close (close-checked) x previous VIX daily close / 100 / sqrt(252).
 

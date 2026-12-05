@@ -16,12 +16,14 @@ It never creates, forces, sizes or changes a trade.
 
 from __future__ import annotations
 
+import copy
 import hashlib
 import json
 from datetime import date
 from typing import Any
 
-STUDY_VERSION = "s7.v1"
+STUDY_VERSION = "s7.v2"
+V1_REGISTERED_ON = date(2026, 12, 5)
 REGISTERED_ON = date(2026, 12, 5)
 #: the only independent evidence after this study: forward shadow sessions on or after this day
 FORWARD_FROM = date(2026, 12, 7)
@@ -41,8 +43,8 @@ CONDITIONS: dict[str, tuple[str, tuple[str, ...]]] = {
 }
 STRATEGIES = ("ORB", "VWAP_EMA")
 
-STUDY_S7: dict[str, Any] = {
-    "version": STUDY_VERSION,
+STUDY_S7_V1: dict[str, Any] = {
+    "version": "s7.v1",
     "scope": "research only; Upstox data already stored in the research store (NIFTY 50 and India VIX 1-minute "
              "and daily) and the bot's recorded data in the trading database (read-only); no Upstox call; never "
              "changes the PAPER bot, a strategy, a risk limit, a configuration value or an existing test; LIVE "
@@ -171,13 +173,46 @@ STUDY_S7: dict[str, Any] = {
 }
 
 
+V1_EXPIRY_RULE = ("an expiry that falls on a session excluded by the session rule (21 Oct 2025, Muhurat only) moves "
+                  "to the previous full session (20 Oct 2025)")
+V2_EXPIRY_RULE = ("an expiry that falls on a SHORT session (fewer than 370 one-minute bars inside 09:15-15:29: 21 Oct "
+                  "2025, Muhurat only) moves to the previous full session (20 Oct 2025); a session excluded only for "
+                  "a stray bar outside 09:15-15:29 keeps its expiry [v2]")
+assert V1_EXPIRY_RULE in STUDY_S7_V1["trades"]["common"]
+
+#: v2 (2026-12-05, AFTER the v1 run): only the expiry correction narrows. Reason: the v1 rule moved every expiry
+#: on a session excluded by the session rule, and 20 such expiries were full sessions excluded only for one stray
+#: bar (09:07 pre-open, 24 Mar - 21 Jul 2022; 15:59 post-close, 30 Apr and 8 May 2025); with several excluded
+#: sessions in a row the v1 rule moved them up to four months back (to 23 Mar 2022). Conditions, buckets, split,
+#: selection and pass rule are unchanged. The v1 result was seen before v2 was registered; both are reported.
+STUDY_S7: dict[str, Any] = {
+    **copy.deepcopy(STUDY_S7_V1),
+    "version": STUDY_VERSION,
+    "trades": {**STUDY_S7_V1["trades"],
+               "common": STUDY_S7_V1["trades"]["common"].replace(V1_EXPIRY_RULE, V2_EXPIRY_RULE)},
+    "amendment_v2": {
+        "registered": "2026-12-05, AFTER the v1 full run (its result was seen); a data-correctness fix, not a "
+                      "re-tuning: nothing that selects or tests a filter changes",
+        "change": "the expiry correction applies only to short sessions (fewer than 370 bars inside 09:15-15:29)",
+        "reason": "v1 moved 21 expiries instead of 1: 20 were full sessions excluded only for a stray 09:07 or "
+                  "15:59 bar, and consecutive excluded sessions sent them as far back as 23 Mar 2022, so option "
+                  "estimates and the C5 expiry buckets around them were wrong",
+        "reporting": "v1 (as run) and v2 are both reported; v2 is the corrected result",
+        "v1_fingerprint": "214e792a8bc29cc50bd3def0ff456ccc9282b5719b65e59515fbc58edad6701d",
+    },
+}
+assert STUDY_S7["trades"]["common"] != STUDY_S7_V1["trades"]["common"]
+
+
 def fingerprint(study: dict[str, Any] = STUDY_S7) -> str:
     """SHA-256 of the canonical JSON of the study design."""
     return hashlib.sha256(json.dumps(study, sort_keys=True, separators=(",", ":")).encode("utf-8")).hexdigest()
 
 
-#: the fingerprint recorded in docs/s7-day-filter-preregistration.md
-REGISTERED_FINGERPRINT = "214e792a8bc29cc50bd3def0ff456ccc9282b5719b65e59515fbc58edad6701d"
+#: the fingerprints recorded in docs/s7-day-filter-preregistration.md
+V1_FINGERPRINT = "214e792a8bc29cc50bd3def0ff456ccc9282b5719b65e59515fbc58edad6701d"
+REGISTERED_FINGERPRINT = "2f0ebb28b671577b35852bfd89b746d3cff45594e1f0d4c3f613964445922f61"
 
 __all__ = ["CONDITIONS", "FORWARD_FROM", "REGISTERED_FINGERPRINT", "REGISTERED_ON", "SEED", "STRATEGIES",
-           "STUDY_S7", "STUDY_VERSION", "TEST_YEARS", "TRAIN_YEARS", "fingerprint"]
+           "STUDY_S7", "STUDY_S7_V1", "STUDY_VERSION", "TEST_YEARS", "TRAIN_YEARS", "V1_FINGERPRINT",
+           "V1_REGISTERED_ON", "fingerprint"]

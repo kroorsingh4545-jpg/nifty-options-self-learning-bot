@@ -12,9 +12,11 @@ from research.day_filter.registration import (
     REGISTERED_ON,
     STRATEGIES,
     STUDY_S7,
+    STUDY_S7_V1,
     STUDY_VERSION,
     TEST_YEARS,
     TRAIN_YEARS,
+    V1_FINGERPRINT,
     fingerprint,
 )
 
@@ -49,5 +51,16 @@ def test_candidate_count_matches_the_conditions() -> None:
     assert "36 candidates" in STUDY_S7["filter"]["candidates"]
 
 
+def test_v1_is_kept_unchanged_and_v2_changes_only_the_expiry_correction() -> None:
+    assert fingerprint(STUDY_S7_V1) == V1_FINGERPRINT and V1_FINGERPRINT in DOC.read_text(encoding="utf-8")
+    assert STUDY_VERSION == "s7.v2" and STUDY_S7_V1["version"] == "s7.v1"
+    changed = {k for k in STUDY_S7 if STUDY_S7.get(k) != STUDY_S7_V1.get(k)}
+    assert changed == {"version", "trades", "amendment_v2"}
+    assert {k for k in STUDY_S7["trades"] if STUDY_S7["trades"][k] != STUDY_S7_V1["trades"][k]} == {"common"}
+    assert "SHORT session" in STUDY_S7["trades"]["common"]
+    for key in ("conditions", "filter", "split", "selection_on_train", "pass_rule_on_test", "multiple_testing"):
+        assert STUDY_S7[key] == STUDY_S7_V1[key]
+
+
 def test_any_change_changes_the_fingerprint() -> None:
-    assert fingerprint({**STUDY_S7, "version": "s7.v2"}) != REGISTERED_FINGERPRINT
+    assert fingerprint({**STUDY_S7, "version": "s7.v3"}) != REGISTERED_FINGERPRINT
