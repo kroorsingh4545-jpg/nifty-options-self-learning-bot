@@ -31,6 +31,7 @@ so may ``chain-schedule`` (about 5 calls per scheduled time);
     orb-study          ORB study E1: Groww ORB replication, our exit vs theirs, ESTIMATED option structures; JSON stored
     day-filter-study   Study S7: no-trade day filter (train 2022-24, test 2025-26) + ORB false breakouts; JSON stored
     day-gate --day D   Study S7 shadow gate: ALLOW / SKIP per strategy for one stored session (never blocks a trade)
+    breakout-strength-study  Study S8: weak vs strong ORB breakouts (train 2022-24, test 2025-26); JSON stored
     calendar           derived session calendar + weekly expiries for a year
     forecast           build forecast (before each session) and outcome rows from stored history
     report [--json]    forecast-vs-reality and volatility report (markdown, or JSON); JSON also stored
@@ -70,6 +71,9 @@ from core.clock import IST, now_ist
 from core.enums import OrderSide, TradingMode
 from research.audit.daily_close import close_flags, use_minute_closes
 from research.audit.data_quality import QualityThresholds, consecutive_clean, day_quality, render_text
+from research.breakout_strength.study import SRow
+from research.breakout_strength.study import render_text as render_breakout_strength
+from research.breakout_strength.study import run as run_breakout_strength
 from research.collect.archive import archive_recorded_quotes
 from research.collect.chain import SnapshotResult, capture_contracts, run_chain_schedule, snapshot_chains
 from research.collect.history import BulkDownloadBlockedError, download_daily, download_minutes, ensure_outside_window
@@ -260,6 +264,8 @@ def _parser() -> argparse.ArgumentParser:
     dfs.add_argument("--json", action="store_true", help="print JSON instead of text")
     dfs.add_argument("--registered-v1", action="store_true",
                      help="reproduce the s7.v1 run (its broader expiry correction); stored as s7_day_filter_study_v1")
+    sub.add_parser("breakout-strength-study").add_argument("--json", action="store_true",
+                                                           help="print JSON instead of text")
     gate = sub.add_parser("day-gate")
     gate.add_argument("--day", type=date.fromisoformat, required=True, help="a session stored in the research store")
     sub.add_parser("forecast")
@@ -1177,6 +1183,40 @@ def _day_filter_study(args: argparse.Namespace, cfg: BotConfig, rcfg: ResearchCo
     return 0
 
 
+def _breakout_strength_study(args: argparse.Namespace, cfg: BotConfig, rcfg: ResearchConfig,
+                             store: ResearchStore) -> int:
+    """Study S8 (design STUDY_S8 s8.v1): the S7 v2 ORB trades by breakout strength."""
+    inp = _s7_inputs(cfg, rcfg, store)
+    if inp is None:
+        print("no NIFTY 1-minute history yet: run `python -m research history` first")
+        return 1
+    tick = rcfg.shadow.option_tick_size
+    fills = orb_study_fills(cfg, tick, int(STUDY_S7["data"]["lot_size"]))
+    rules = shadow_rules(cfg, tick)["orb_options"]
+    orb_rule = sample_settings(cfg, rcfg).orb
+    rows: list[SRow] = []
+    refused = 0
+    for day in inp.used:
+        s = inp.sessions[day]
+        for e in our_entries(s, orb_rule, IST):
+            p = Pricer(s, e.m, inp.mk)
+            t = our_exit_long(s, e, p, fills, rules) if p.ok else "NO_PRICER"
+            if isinstance(t, str):
+                refused += 1
+                continue
+            width = e.hi - e.lo
+            strength = ((e.spot - e.hi) if e.direction > 0 else (e.lo - e.spot)) / width if width > 0 else None
+            fb = {h: back_inside([float(x) for x in s.c[e.m + 1:min(e.m + h, LAST_BAR) + 1]], e.hi, e.lo)
+                  for h in FB_HORIZONS}
+            rows.append(SRow(day, float(t.net), strength, fb))
+    rep = run_breakout_strength(rows, data={"sessions": len(inp.used), "refused_premium_band": refused,
+                                            "expiry_corrections": inp.expiry_corrections})
+    body = json.dumps(rep, indent=1, default=str)
+    store.save_report("s8_breakout_strength_study", body)
+    print(body if args.json else "\n".join(render_breakout_strength(rep)))
+    return 0
+
+
 def _day_gate(args: argparse.Namespace, cfg: BotConfig, rcfg: ResearchConfig, store: ResearchStore) -> int:
     """S7 shadow gate for one stored session, with the filters chosen by the stored s7_day_filter_study report."""
     body = store.latest_report("s7_day_filter_study")
@@ -1359,6 +1399,8 @@ def _dispatch(args: argparse.Namespace, cfg: BotConfig, rcfg: ResearchConfig, st
         return _orb_study(args, cfg, rcfg, store)
     if cmd == "day-filter-study":
         return _day_filter_study(args, cfg, rcfg, store)
+    if cmd == "breakout-strength-study":
+        return _breakout_strength_study(args, cfg, rcfg, store)
     if cmd == "day-gate":
         return _day_gate(args, cfg, rcfg, store)
     if cmd == "vwap-study":
