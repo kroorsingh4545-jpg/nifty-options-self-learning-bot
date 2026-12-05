@@ -383,9 +383,11 @@ def test_the_flush_cap_is_bounded() -> None:
     for bad in (99, 50_001):
         with pytest.raises(ValueError):
             MarketRecordingSection(max_rows_per_flush=bad)
-    for bad in (-1, 11):
+    for bad in (-1, 26):
         with pytest.raises(ValueError):
             MarketRecordingSection(next_expiry_band=bad)
+        with pytest.raises(ValueError):
+            MarketRecordingSection(near_expiry_wing_band=bad)
 
 
 # --------------------------------------------------------------------------- #

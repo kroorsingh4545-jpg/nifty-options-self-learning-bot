@@ -1434,9 +1434,13 @@ def _regime_validate(args: argparse.Namespace, cfg: BotConfig, rcfg: ResearchCon
 
 def expected_option_contracts(cfg: BotConfig) -> int:
     """Option contracts the bot keeps subscribed: nearest expiry ATM +/- strike_band and,
-    when recorded, the next expiry ATM +/- next_expiry_band (CE and PE each)."""
+    when recorded, the next expiry ATM +/- next_expiry_band (CE and PE each). Recording-only
+    wings widen the nearest expiry to ATM +/- near_expiry_wing_band."""
     rec = cfg.settings.market_recording
-    n = 2 * (2 * cfg.settings.instruments.strike_band + 1)
+    near = cfg.settings.instruments.strike_band
+    if rec.enabled:
+        near = max(near, rec.near_expiry_wing_band)
+    n = 2 * (2 * near + 1)
     if rec.enabled and rec.next_expiry_band > 0:
         n += 2 * (2 * rec.next_expiry_band + 1)
     return n

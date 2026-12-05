@@ -59,10 +59,14 @@ class OptionUniverse:
         return add, remove
 
     def select(self, spot: float, opt: OptionType, mode: str, offset: int) -> Instrument | None:
+        """The contract for a strike rule, or None. Never a strike outside ATM +/- ``band``: such
+        contracts may be on the feed for recording only (wings) and must never be traded."""
         atm = self.atm(spot)
         if mode == "ATM" or offset == 0:
             strike = atm
         else:
+            if offset > self.band:
+                return None
             direction = -1 if (mode == "ITM") == (opt is OptionType.CE) else 1
             strike = atm + direction * offset * self.step
         return self.by_strike.get((strike, opt))
