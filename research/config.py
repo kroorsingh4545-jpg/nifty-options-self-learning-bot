@@ -102,6 +102,15 @@ class ForecastSection(_Frozen):
     live_margin_minutes: int = Field(default=5, ge=1, le=60)
     # Today's daily candle from Upstox is accepted as final only after this time (IST)
     daily_final_after: time = time(15, 40)
+    # A NIFTY daily close more than this % away from BOTH the average of that day's 1-minute closes from
+    # close_check_from to the close AND its last 1-minute close is FLAGGED and never used by forecasts or
+    # outcomes: the last 1-minute close stands in for it. 1,210 days (2022-2026): largest genuine gap to the
+    # nearer reference 0.066 %; 30 Nov 2026 (daily 26,150.55) 0.689 %. Checked only when the 1-minute history
+    # reaches close_check_last_minute with at least close_check_min_minutes candles in the window.
+    max_close_diff_pct: float = Field(default=0.25, gt=0.0, le=5.0)
+    close_check_from: time = time(15, 0)
+    close_check_last_minute: time = time(15, 25)
+    close_check_min_minutes: int = Field(default=25, ge=5, le=60)
 
     @model_validator(mode="after")
     def _terciles(self) -> ForecastSection:

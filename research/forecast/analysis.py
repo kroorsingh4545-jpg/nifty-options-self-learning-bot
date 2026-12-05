@@ -21,12 +21,14 @@ Bucket edges below (gap size, VIX change) are reporting bins, not trading rules.
 from __future__ import annotations
 
 import math
+from collections.abc import Mapping
 from datetime import date, timedelta
 from typing import Any
 
 import numpy as np
 import pandas as pd
 
+from research.audit.daily_close import CloseFlag, use_minute_closes
 from research.store import ResearchStore
 from volatility import CALENDAR_DAYS, TRADING_DAYS
 from volatility.calibration import (
@@ -270,9 +272,11 @@ def vrp(df: pd.DataFrame, *, horizon_days: int = 30) -> dict[str, Any]:
 
 
 def current_state(df: pd.DataFrame, store: ResearchStore, nifty_key: str, vix_key: str,
-                  calib: dict[str, Any] | None = None) -> dict[str, Any]:
+                  calib: dict[str, Any] | None = None,
+                  close_flags: Mapping[date, CloseFlag] | None = None) -> dict[str, Any]:
     d = pd.read_sql("SELECT session_date, open, high, low, close FROM daily_candles WHERE instrument_key = ?"
                     " AND complete = 1 ORDER BY session_date", store.con, params=(nifty_key,))
+    d = use_minute_closes(d, close_flags or {}, close_col="close", open_col="open", high_col="high", low_col="low")
     vx = pd.read_sql("SELECT session_date, close FROM daily_candles WHERE instrument_key = ? AND complete = 1"
                      " ORDER BY session_date", store.con, params=(vix_key,))
     o, h, lo, c = (d[k].to_numpy(dtype=float) for k in ("open", "high", "low", "close"))
@@ -323,12 +327,13 @@ def current_state(df: pd.DataFrame, store: ResearchStore, nifty_key: str, vix_ke
     return out
 
 
-def full_report(store: ResearchStore, nifty_key: str, vix_key: str, *, block: int) -> dict[str, Any]:
+def full_report(store: ResearchStore, nifty_key: str, vix_key: str, *, block: int,
+                close_flags: Mapping[date, CloseFlag] | None = None) -> dict[str, Any]:
     df = load_joined(store)
     calib = calibration(df, block=block)
     return {"calibration": calib, "overnight_intraday": overnight_intraday(df),
             "forecasters": compare_forecasters(df), "vrp": vrp(df),
-            "current": current_state(df, store, nifty_key, vix_key, calib)}
+            "current": current_state(df, store, nifty_key, vix_key, calib, close_flags=close_flags)}
 
 
 __all__ = ["FORECASTERS", "LABELS", "calibration", "compare_forecasters", "current_state", "full_report",

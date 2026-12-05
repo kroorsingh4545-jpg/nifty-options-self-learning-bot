@@ -4,16 +4,21 @@ One row per observed NIFTY session (special sessions included, flagged): the
 index OHLC, the India VIX close of the same date (NaN when Upstox has none or
 the candle was invalid), and the 5-minute intraday realised variance from the
 1-minute candles (NaN when a session has too few minutes).
+
+A FLAGGED daily close (``research.audit.daily_close``: more than
+``max_close_diff_pct`` away from the day's last 1-minute close) is never used:
+``c`` holds the last 1-minute close instead, and ``close_flag`` says why.
 """
 
 from __future__ import annotations
 
-from collections.abc import Iterable
+from collections.abc import Iterable, Mapping
 from datetime import date
 
 import numpy as np
 import pandas as pd
 
+from research.audit.daily_close import CloseFlag, use_minute_closes
 from research.store import ResearchStore
 from volatility.realised import intraday_realised_var
 
@@ -41,8 +46,11 @@ def intraday_rv(store: ResearchStore, key: str, *, step: int, min_minutes: int) 
 
 
 def load_panel(store: ResearchStore, nifty_key: str, vix_key: str, *, special: Iterable[date], step: int,
-               min_minutes: int) -> pd.DataFrame:
+               min_minutes: int, close_flags: Mapping[date, CloseFlag] | None = None) -> pd.DataFrame:
     nifty = _daily(store, nifty_key).set_axis(["session_date", "o", "h", "l", "c"], axis=1)
+    flags = dict(close_flags or {})
+    nifty["close_flag"] = nifty["session_date"].map(lambda d: flags[d].line() if d in flags else None)
+    nifty = use_minute_closes(nifty, flags, open_col="o", high_col="h", low_col="l")
     vix = _daily(store, vix_key)[["session_date", "close"]].set_axis(["session_date", "vix"], axis=1)
     rv = intraday_rv(store, nifty_key, step=step, min_minutes=min_minutes)
     panel = nifty.merge(vix, on="session_date", how="left").merge(rv, on="session_date", how="left")

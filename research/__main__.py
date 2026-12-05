@@ -59,12 +59,13 @@ from config.loader import ConfigError, load_config
 from config.settings import BotConfig, EffectiveRateLimits, WindowLimits
 from core.clock import IST, now_ist
 from core.enums import OrderSide, TradingMode
+from research.audit.daily_close import close_flags, use_minute_closes
 from research.audit.data_quality import QualityThresholds, consecutive_clean, day_quality, render_text
 from research.collect.archive import archive_recorded_quotes
 from research.collect.chain import SnapshotResult, capture_contracts, run_chain_schedule, snapshot_chains
 from research.collect.history import BulkDownloadBlockedError, download_daily, download_minutes, ensure_outside_window
 from research.collect.quotes import summarize_recorded_quotes
-from research.config import BlockedWindow, ResearchConfig, load_research_config
+from research.config import BlockedWindow, ForecastSection, ResearchConfig, load_research_config
 from research.decision.bias import VarianceBias
 from research.decision.evaluate import evaluate as evaluate_engine
 from research.decision.evaluate import render_text as render_engine
@@ -251,6 +252,12 @@ def _history(args: argparse.Namespace, cfg: BotConfig, rcfg: ResearchConfig, sto
                 s = await download_minutes(source, store, names[k], start=rcfg.history.minute_from, end=end,
                                            interval=rcfg.history.minute_interval, now=now_ist)
                 print(s.line())
+        if "nifty" in keys:  # the daily close vs the day's last 1-minute close (research store only, no call)
+            flags = close_flags(store, names["nifty"], rcfg.forecast)
+            for f in flags.values():
+                print(f"DAILY CLOSE FLAGGED {f.line()}")
+            if not flags:
+                print("daily close check: every NIFTY daily close agrees with its 1-minute history")
         return 0
 
     return asyncio.run(_with_source(cfg, rcfg, work))
@@ -422,17 +429,21 @@ def _shadow(args: argparse.Namespace, cfg: BotConfig, rcfg: ResearchConfig, stor
     return 0
 
 
-def _nifty_daily(store: ResearchStore, key: str) -> pd.DataFrame:
+def _nifty_daily(store: ResearchStore, key: str, fc: ForecastSection | None = None) -> pd.DataFrame:
+    """NIFTY daily open / close; a flagged daily close (research.audit.daily_close) is replaced by the day's last
+    1-minute close. ``fc`` is research.yaml's forecast section; without it the same defaults are used, so a
+    caller that does not pass it still never sees a flagged close."""
     d = pd.read_sql("SELECT session_date, open AS o, close AS c FROM daily_candles WHERE instrument_key = ?"
                     " AND complete = 1 ORDER BY session_date", store.con, params=(key,))
     d["session_date"] = pd.to_datetime(d["session_date"]).dt.date
-    return d
+    return use_minute_closes(d, close_flags(store, key, fc or ForecastSection()))
 
 
 def _vol_context(cfg: BotConfig, rcfg: ResearchConfig, store: ResearchStore, trading: sqlite3.Connection,
                  cost_fn: Callable[[int, float, float], float]) -> VolContext:
     v, index_key = rcfg.volatility, rcfg.instruments.nifty_index_key
-    shares = trailing_overnight_shares(_nifty_daily(store, index_key), lookback=v.overnight_lookback_sessions,
+    shares = trailing_overnight_shares(_nifty_daily(store, index_key, rcfg.forecast),
+                                       lookback=v.overnight_lookback_sessions,
                                        reliable_from=rcfg.forecast.reliable_open_from,
                                        default=v.default_overnight_share)
 
@@ -469,7 +480,7 @@ def _intraday_vol(args: argparse.Namespace, rcfg: ResearchConfig, store: Researc
     if nifty.empty or vix.empty:
         print("no NIFTY / India VIX 1-minute history yet: run `python -m research history` first")
         return 1
-    shares = trailing_overnight_shares(_nifty_daily(store, rcfg.instruments.nifty_index_key),
+    shares = trailing_overnight_shares(_nifty_daily(store, rcfg.instruments.nifty_index_key, rcfg.forecast),
                                        lookback=v.overnight_lookback_sessions,
                                        reliable_from=rcfg.forecast.reliable_open_from,
                                        default=v.default_overnight_share)
@@ -519,7 +530,7 @@ def _history_samples(cfg: BotConfig, rcfg: ResearchConfig, store: ResearchStore,
         bars.setdefault(t.date(), {})[t.time()] = (float(o), float(h), float(lo), float(c))
     vix_m = pd.read_sql("SELECT start_time, close FROM minute_candles WHERE instrument_key = ? AND"
                         " interval_minutes = 1 AND complete = 1 ORDER BY start_time", store.con, params=(vkey,))
-    nd = _nifty_daily(store, nkey)
+    nd = _nifty_daily(store, nkey, rcfg.forecast)
     vd = pd.read_sql("SELECT session_date, close FROM daily_candles WHERE instrument_key = ? AND complete = 1"
                      " ORDER BY session_date", store.con, params=(vkey,))
     daily = DailyHistory([date.fromisoformat(str(d)) for d in nd["session_date"]], nd["o"].tolist(),
@@ -625,7 +636,8 @@ def _orb_study(args: argparse.Namespace, cfg: BotConfig, rcfg: ResearchConfig, s
         prev = [x for x in vix_days if x < day][-1:] if vix_days else []
         prepared.append(make_session(day, day_bars[day], vix_bars.get(day), vix_close[prev[0]] if prev else None))
     v = rcfg.volatility
-    shares = trailing_overnight_shares(_nifty_daily(store, nkey), lookback=v.overnight_lookback_sessions,
+    shares = trailing_overnight_shares(_nifty_daily(store, nkey, rcfg.forecast),
+                                       lookback=v.overnight_lookback_sessions,
                                        reliable_from=rcfg.forecast.reliable_open_from,
                                        default=v.default_overnight_share)
     expiries = sorted(e.expiry for e in weekly_expiries(sessions[0], last + timedelta(days=14),
@@ -689,7 +701,7 @@ def _regime_context(cfg: BotConfig, rcfg: ResearchConfig, store: ResearchStore,
         bars = store.minute_closes(vkey, at - timedelta(minutes=5), at)
         return bars[-1][1] if bars else None
 
-    nd = _nifty_daily(store, nkey)
+    nd = _nifty_daily(store, nkey, rcfg.forecast)
     vd = pd.read_sql("SELECT session_date, close FROM daily_candles WHERE instrument_key = ? AND complete = 1"
                      " ORDER BY session_date", store.con, params=(vkey,))
     daily = DailyHistory([date.fromisoformat(str(d)) for d in nd["session_date"]], nd["o"].tolist(),
@@ -828,8 +840,9 @@ def _dispatch(args: argparse.Namespace, cfg: BotConfig, rcfg: ResearchConfig, st
         if store.count("vol_forecasts") == 0:
             print("no forecast rows yet: run `python -m research forecast` first")
             return 1
-        rep = full_report(store, rcfg.instruments.nifty_index_key, rcfg.instruments.india_vix_key,
-                          block=rcfg.forecast.block_bootstrap)
+        nkey = rcfg.instruments.nifty_index_key
+        rep = full_report(store, nkey, rcfg.instruments.india_vix_key, block=rcfg.forecast.block_bootstrap,
+                          close_flags=close_flags(store, nkey, rcfg.forecast))
         body = json.dumps(rep, indent=1, default=str)
         store.save_report("forecast_vs_reality", body)
         print(body if args.json else render_markdown(rep))
