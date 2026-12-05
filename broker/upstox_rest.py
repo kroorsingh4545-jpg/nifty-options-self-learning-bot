@@ -380,6 +380,25 @@ class UpstoxRestClient(MarketDataSource):
         data = await self._get("/v2/option/chain", params)
         return {"underlying_key": underlying_key, "expiry": expiry.isoformat(), "rows": data or []}
 
+    # Upstox market analytics (read-only market data; used by research only, never by the bot).
+    # Never retried: a caller must see the first auth / scope / rate-limit failure and stop.
+    async def get_market_pcr(self, underlying_key: str, expiry: date, day: date,
+                             bucket_interval: int = 1) -> dict[str, Any]:
+        """Put-call ratio of one expiry on one past or current day, in ``bucket_interval``-minute buckets
+        (``insights``: time, pcr, spot_price), plus the day's PCR and ``spot_closing_price``."""
+        params = {"instrument_key": underlying_key, "expiry": expiry.isoformat(), "date": day.isoformat(),
+                  "bucket_interval": str(bucket_interval)}
+        data = await self._request("GET", "/v2/market/pcr", params=params, category=ApiCategory.STANDARD,
+                                   retry=False)
+        return data if isinstance(data, dict) else {}
+
+    async def get_market_oi(self, underlying_key: str, expiry: date, day: date) -> dict[str, Any]:
+        """End-of-day call and put open interest per strike of one expiry on one day."""
+        params = {"instrument_key": underlying_key, "expiry": expiry.isoformat(), "date": day.isoformat()}
+        data = await self._request("GET", "/v2/market/oi", params=params, category=ApiCategory.STANDARD,
+                                   retry=False)
+        return data if isinstance(data, dict) else {}
+
     async def get_ltp(self, instrument_keys: Sequence[str]) -> dict[str, float]:
         """REST LTP snapshot — for recovery only; the WebSocket is primary."""
         out: dict[str, float] = {}

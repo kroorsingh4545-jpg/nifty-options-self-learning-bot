@@ -47,4 +47,30 @@ class ReadOnlySource:
         return await self._delegate.get_option_chain(underlying_key, expiry)
 
 
-__all__ = ["ReadOnlySource", "ResearchSource"]
+class AnalyticsSource(Protocol):
+    async def get_market_pcr(self, underlying_key: str, expiry: date, day: date,
+                             bucket_interval: int = 1) -> dict[str, Any]: ...
+
+    async def get_market_oi(self, underlying_key: str, expiry: date, day: date) -> dict[str, Any]: ...
+
+
+class ReadOnlyAnalyticsSource:
+    """Forwards exactly the two Upstox market-analytics reads (PCR, OI); nothing else.
+
+    Kept apart from ``ReadOnlySource`` so the daily PCR / OI step holds only
+    what it needs, and every other research module keeps its four calls."""
+
+    __slots__ = ("_delegate",)
+
+    def __init__(self, delegate: AnalyticsSource) -> None:
+        self._delegate = delegate
+
+    async def get_market_pcr(self, underlying_key: str, expiry: date, day: date,
+                             bucket_interval: int = 1) -> dict[str, Any]:
+        return await self._delegate.get_market_pcr(underlying_key, expiry, day, bucket_interval)
+
+    async def get_market_oi(self, underlying_key: str, expiry: date, day: date) -> dict[str, Any]:
+        return await self._delegate.get_market_oi(underlying_key, expiry, day)
+
+
+__all__ = ["AnalyticsSource", "ReadOnlyAnalyticsSource", "ReadOnlySource", "ResearchSource"]
