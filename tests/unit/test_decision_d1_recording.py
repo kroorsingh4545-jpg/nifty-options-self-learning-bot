@@ -414,21 +414,25 @@ async def _prepared(start: datetime | None = None) -> Sim:
     return sim
 
 
-async def test_the_configured_band_is_five_strikes_and_the_next_expiry_three() -> None:
+async def test_the_configured_bands_trade_five_strikes_and_record_wings_and_the_next_expiry() -> None:
+    # owner 2026-12-05: next expiry 3 -> 10 strikes, nearest-expiry wings 0 -> 12 (recording only)
     assert CFG.settings.instruments.strike_band == 5
-    assert CFG.settings.market_recording.next_expiry_band == 3
+    assert CFG.settings.market_recording.next_expiry_band == 10
+    assert CFG.settings.market_recording.near_expiry_wing_band == 12
     sim = await _prepared()
     bot = sim.bot
-    assert bot.universe is not None and bot.recording_universe is not None
+    assert bot.universe is not None and bot.recording_universe is not None and bot.wing_universe is not None
     assert bot.recording_universe.expiry.isoformat() == NEXT
     await sim.step(at(9, 15), 24500.0)
     await bot.recenter_universe()
     trading, recording = bot.universe.subscribed, bot.recording_universe.subscribed
-    assert len(trading) == 22 and len(recording) == 14 and not trading & recording
+    # the synthetic list has 24200-24800 per expiry (ATM +/- 6), so both recording bands stop at 13 strikes
+    assert len(trading) == 22 and len(recording) == 26 and not trading & recording
+    assert len(bot.wing_universe.subscribed) == 26 and trading < bot.wing_universe.subscribed
     assert all(k.startswith("NSE_FO|N") for k in recording)
     subscribed = set().union(*(add for add, _ in sim.subs)) - set().union(*(rem for _, rem in sim.subs))
     assert trading | recording | {INDEX, FUT, VIX} <= subscribed
-    assert len(bot.subscribed_keys()) == 22 + 14 + 3
+    assert len(bot.subscribed_keys()) == 26 + 26 + 3
 
 
 async def test_vix_is_subscribed_but_never_a_base_key_of_the_entry_gates() -> None:
@@ -548,7 +552,7 @@ async def test_trading_is_unaffected_when_every_recording_write_fails(tmp_path: 
 #: they catch an accidental O(n^2) or a per-row commit, not small slowdowns
 CLOSE_BOUND_SECONDS = 30.0
 PURGE_BOUND_SECONDS = 10.0
-ROWS_PER_DAY = 170_000  # 36 contracts + 3 market keys, 5-second samples, one session
+ROWS_PER_DAY = 420_000  # 92 contracts + 3 market keys, 5-second samples, one session (owner 2026-12-05 bands)
 
 
 def test_close_drains_a_full_backlog_in_bounded_time(tmp_path: Path) -> None:
@@ -584,10 +588,10 @@ def _replay(subs: list[tuple[set[str], set[str]]]) -> set[str]:
 
 
 async def test_an_expiry_roll_moves_contracts_between_universes_without_dropping_any() -> None:
-    """Day 1: nearest expiry E1 traded (+/- 5), next expiry E2 recorded (+/- 3).
-    After E1 expires, start_of_day makes E2 the traded expiry and E3 the
-    recorded one. The E2 contracts already on the feed stay subscribed the
-    whole time; every E1 contract leaves; E3 joins."""
+    """Day 1: nearest expiry E1 traded (+/- 5) with recording-only wings (+/- 12), next expiry E2
+    recorded (+/- 10); the synthetic list has strikes 24200-24800 (ATM +/- 6) per expiry. After E1
+    expires, start_of_day makes E2 the traded (and wing) expiry and E3 the recorded one. The E2
+    contracts already on the feed stay subscribed the whole time; every E1 contract leaves; E3 joins."""
     e1, e2, e3 = "2026-11-10", "2026-11-17", "2026-11-24"
     futures = [i for i in instrument_list() if i.option_type is None]
 
@@ -600,10 +604,11 @@ async def test_an_expiry_roll_moves_contracts_between_universes_without_dropping
     await bot.prepare()
     await sim.step(at(9, 15), 24500.0)
     await bot.recenter_universe()
-    assert bot.universe is not None and bot.recording_universe is not None
+    assert bot.universe is not None and bot.recording_universe is not None and bot.wing_universe is not None
     day1_e2 = set(bot.recording_universe.subscribed)
-    assert len(day1_e2) == 14 and all(k.startswith("NSE_FO|N") for k in day1_e2)
-    day1_e1 = set(bot.universe.subscribed)
+    assert len(day1_e2) == 26 and all(k.startswith("NSE_FO|N") for k in day1_e2)
+    day1_e1 = set(bot.universe.subscribed) | bot.wing_universe.subscribed
+    assert len(day1_e1) == 26
 
     day2 = datetime(2026, 11, 11, 9, 0, tzinfo=at(9, 0).tzinfo)
     sim.wall.now = day2
@@ -617,11 +622,13 @@ async def test_an_expiry_roll_moves_contracts_between_universes_without_dropping
     assert not removed & day1_e2  # the E2 contracts never left the feed
     feed = _replay(sim.subs)
     assert not feed & day1_e1  # every expired E1 contract left
-    trading, recording = bot.universe.subscribed, bot.recording_universe.subscribed
+    assert bot.wing_universe is not None and bot.wing_universe.expiry.isoformat() == e2
+    trading, recording, wings = bot.universe.subscribed, bot.recording_universe.subscribed, bot.wing_universe.subscribed
     assert len(trading) == 22 and all(k.startswith("NSE_FO|N") for k in trading)
-    assert len(recording) == 14 and all(k.startswith("NSE_FO|M") for k in recording)
-    assert day1_e2 <= trading
-    assert feed == trading | recording | bot.base_keys() | bot.recording_keys()
+    assert len(wings) == 26 and trading < wings
+    assert len(recording) == 26 and all(k.startswith("NSE_FO|M") for k in recording)
+    assert day1_e2 <= wings
+    assert feed == trading | wings | recording | bot.base_keys() | bot.recording_keys()
 
 
 def test_the_daily_retention_purge_at_production_volume_is_bounded(tmp_path: Path) -> None:

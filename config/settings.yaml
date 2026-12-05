@@ -89,13 +89,15 @@ market_recording:                # saved for session reviews; trading never read
   flush_interval_seconds: 5
   option_quote_retention_days: 30 # older option_quotes / market_quotes are deleted at start-up and after the close
   # Recording-only extras (decision-engine D1, owner 2026-11-15). Never traded, never used by an entry gate.
-  next_expiry_band: 3            # also record the NEXT weekly expiry, ATM +/- 3 strikes (0 = off)
-  near_expiry_wing_band: 0       # also record the NEAREST expiry out to ATM +/- N strikes (wings, never traded; 0 = off)
+  next_expiry_band: 10           # also record the NEXT weekly expiry, ATM +/- 10 strikes (0 = off; owner 2026-12-05: 3 -> 10)
+  near_expiry_wing_band: 12      # also record the NEAREST expiry out to ATM +/- 12 strikes (wings, never traded; 0 = off;
+                                 # owner 2026-12-05: 0 -> 12, TBS item 5). Trading stays ATM +/- instruments.strike_band.
   record_vix: true               # subscribe India VIX and record its quotes
   record_market_quotes: true     # NIFTY index, current future and VIX quotes in market_quotes (5 s)
   max_rows_per_flush: 5000       # a backlog is written over several flushes, never in one long write
-  # Expected load with these settings: about 39 subscriptions (Upstox full-mode limit 2,000) and about
-  # 170,000 quote rows / 52 MB a day, about 1.2 GB at the 30-day retention.
+  # Expected load with these settings: about 95 subscriptions (50 nearest + 42 next + 3 market keys; Upstox
+  # full-mode limit 2,000) and about 420,000 quote rows / 130 MB a day, about 3.8 GB at the 30-day retention
+  # (scaled from the 39-subscription measurement, not yet measured). `archive-quotes` copies them to research.db.
 
 paper_broker:
   starting_funds: 200000

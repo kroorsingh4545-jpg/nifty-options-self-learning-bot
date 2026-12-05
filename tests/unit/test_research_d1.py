@@ -299,7 +299,12 @@ def test_the_expected_option_window_follows_the_bot_configuration() -> None:
     from research.__main__ import expected_option_contracts
 
     cfg = load_config(use_default_env_file=False)
-    assert expected_option_contracts(cfg) == 2 * 11 + 2 * 7  # nearest +/- 5 and next expiry +/- 3, CE and PE
+    # nearest expiry +/- 12 (trading +/- 5 plus recording-only wings) and next expiry +/- 10, CE and PE
+    assert expected_option_contracts(cfg) == 2 * 25 + 2 * 21
     off = cfg.model_copy(update={"settings": cfg.settings.model_copy(update={
         "market_recording": cfg.settings.market_recording.model_copy(update={"next_expiry_band": 0})})})
-    assert expected_option_contracts(off) == 22
+    assert expected_option_contracts(off) == 50
+    none = cfg.model_copy(update={"settings": cfg.settings.model_copy(update={
+        "market_recording": cfg.settings.market_recording.model_copy(update={"next_expiry_band": 0,
+                                                                             "near_expiry_wing_band": 0})})})
+    assert expected_option_contracts(none) == 22

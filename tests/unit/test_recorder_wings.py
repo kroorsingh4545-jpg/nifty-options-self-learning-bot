@@ -24,17 +24,22 @@ VIX = CFG.settings.instruments.india_vix_key
 
 
 def wide_list() -> list[Any]:
-    """Nearest expiry 23800-25200 (covers ATM 24500 +/- 14), next expiry 24200-24800, the futures."""
+    """Both expiries 23800-25200 (cover ATM 24500 +/- 14), and the futures."""
     near = [parse_instrument(option_contract(k, o, NEAR, key=f"NSE_FO|{k}{o}"))
             for k in range(23800, 25250, 50) for o in ("CE", "PE")]
     nxt = [parse_instrument(option_contract(k, o, NEXT, key=f"NSE_FO|N{k}{o}"))
-           for k in range(24200, 24850, 50) for o in ("CE", "PE")]
+           for k in range(23800, 25250, 50) for o in ("CE", "PE")]
     return near + nxt + [i for i in instrument_list() if i.option_type is None]
 
 
+#: the recording bands before the owner's 2026-12-05 change (next expiry +/- 3, no wings)
+BEFORE = {"next_expiry_band": 3, "near_expiry_wing_band": 0}
+
+
 def cfg_with(*, strike_band: int | None = None, **rec: Any) -> BotConfig:
+    """The configuration with the pre-change recording bands, then ``rec`` on top."""
     s = CFG.settings
-    upd: dict[str, Any] = {"market_recording": s.market_recording.model_copy(update=rec)}
+    upd: dict[str, Any] = {"market_recording": s.market_recording.model_copy(update={**BEFORE, **rec})}
     if strike_band is not None:
         upd["instruments"] = s.instruments.model_copy(update={"strike_band": strike_band})
     return CFG.model_copy(update={"settings": s.model_copy(update=upd)})
@@ -57,19 +62,44 @@ def fed(sim: Sim) -> set[str]:
 # --------------------------------------------------------------------------- #
 
 
-def test_the_flag_is_off_by_default_in_code_and_in_settings_yaml() -> None:
+def test_the_flag_is_off_by_default_in_code() -> None:
     assert MarketRecordingSection().near_expiry_wing_band == 0
-    assert CFG.settings.market_recording.near_expiry_wing_band == 0
+    assert MarketRecordingSection().next_expiry_band == 3
+
+
+def test_settings_yaml_records_wings_12_and_the_next_expiry_10_and_trades_5() -> None:
+    # owner 2026-12-05 (TBS item 5, the Phase-1 audit's suggested values)
+    assert CFG.settings.market_recording.near_expiry_wing_band == 12
+    assert CFG.settings.market_recording.next_expiry_band == 10
+    assert CFG.settings.instruments.strike_band == 5  # the trading band is unchanged
+
+
+async def test_the_configured_bands_subscribe_95_keys_and_trade_only_atm_5() -> None:
+    sim = await prepared(CFG)
+    bot = sim.bot
+    assert bot.universe is not None and bot.wing_universe is not None and bot.recording_universe is not None
+    assert len(bot.universe.subscribed) == 22
+    assert len(bot.wing_universe.subscribed) == 50 and len(bot.recording_universe.subscribed) == 42
+    assert len(bot.subscribed_keys()) == 50 + 42 + 3 == 95
+    assert fed(sim) == bot.subscribed_keys()
+    assert expected_option_contracts(CFG) == 50 + 42
+    for opt in (OptionType.CE, OptionType.PE):
+        for mode in ("ITM", "OTM"):
+            for offset in range(13):
+                inst = bot.universe.select(24500.0, opt, mode, offset)
+                assert (inst is None) == (offset > 5)
+                assert inst is None or inst.expiry == bot.universe.expiry
 
 
 async def test_off_subscribes_exactly_what_the_bot_did_before() -> None:
-    sim = await prepared(CFG)
+    cfg = cfg_with()
+    sim = await prepared(cfg)
     bot = sim.bot
     assert bot.wing_universe is None
     assert bot.universe is not None and bot.recording_universe is not None
     assert len(bot.universe.subscribed) == 22 and len(bot.recording_universe.subscribed) == 14
     assert fed(sim) == bot.universe.subscribed | bot.recording_universe.subscribed | {INDEX, FUT, VIX}
-    assert expected_option_contracts(CFG) == 22 + 14
+    assert expected_option_contracts(cfg) == 22 + 14
 
 
 async def test_a_wing_band_not_wider_than_the_trading_band_adds_nothing() -> None:
