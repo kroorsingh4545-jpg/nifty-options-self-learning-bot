@@ -43,3 +43,6 @@ dist/
 # Claude Code agent worktrees (local only)
 .claude/worktrees/
 data/*.bak*
+
+# Local scratch work and task reports (local only)
+scratch/
