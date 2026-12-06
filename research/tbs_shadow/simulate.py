@@ -162,6 +162,37 @@ def s1_sides(ch: Chain, ms: int, spot: float) -> tuple[list[Side] | None, str]:
     return [Side(True, atm, atm + w), Side(False, atm, atm - w)], ""
 
 
+def delta_wing(ch: Chain, ms: int, short: float, call: bool, target: float) -> float | None:
+    """tbs.v4 S1c: the recorded strike beyond ``short`` (above it for a call, below for a put) whose |delta| at
+    ``ms`` is nearest ``target`` (tie: further OTM); None if that side's recorded deltas do not bracket ``target``
+    (the target-delta strike is outside the recorded band)."""
+    seen: list[tuple[float, float]] = []  # (|delta|, strike)
+    for (k, c), s in ch.options.items():
+        if c is not call or (call and k <= short) or (not call and k >= short):
+            continue
+        q = s.at(ms, OPTION_QUOTE_MAX_AGE_S)
+        if q is not None and q.delta is not None:
+            seen.append((abs(q.delta), k))
+    if not seen or min(d for d, _ in seen) > target or max(d for d, _ in seen) < target:
+        return None
+    return min(seen, key=lambda dk: (abs(dk[0] - target), -abs(dk[1] - short)))[1]
+
+
+def s1_delta_wing_sides(ch: Chain, ms: int, spot: float, target: float) -> tuple[list[Side] | None, str]:
+    """tbs.v4 S1c: S1's ATM shorts, each wing at the recorded strike nearest ``target`` |delta|."""
+    atm_sides, why = s1_sides(ch, ms, spot)
+    if atm_sides is None:
+        return None, why
+    atm = atm_sides[0].short
+    sides: list[Side] = []
+    for call in (True, False):
+        k = delta_wing(ch, ms, atm, call, target)
+        if k is None:
+            return None, f"no data: {target:g}-delta {'call' if call else 'put'} wing not in the recorded band"
+        sides.append(Side(call, atm, k))
+    return sides, ""
+
+
 def s2_short(ch: Chain, ms: int, spot: float, call: bool) -> float | None:
     """The OTM strike whose recorded |delta| is in the registered range and closest to the target (tie: further
     OTM)."""
@@ -477,5 +508,5 @@ def render(rep: dict[str, Any]) -> list[str]:
 
 
 __all__ = ["STRATEGIES", "Chain", "OpenSide", "Q", "Series", "Side", "atm_strike", "buy_price", "entry_quote_ok",
-           "legs_of", "lots_for", "max_loss_per_lot", "render", "risk_per_lot", "run", "run_session", "run_trade",
-           "s1_sides", "s2_sides", "s2_short", "sell_price", "summarise"]
+           "delta_wing", "legs_of", "lots_for", "max_loss_per_lot", "render", "risk_per_lot", "run", "run_session",
+           "run_trade", "s1_delta_wing_sides", "s1_sides", "s2_sides", "s2_short", "sell_price", "summarise"]

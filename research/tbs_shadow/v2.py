@@ -24,11 +24,16 @@ from research.tbs_shadow.registration_v2 import (
     STUDY_VERSION,
     VARIANTS,
 )
-from research.tbs_shadow.simulate import Chain, Side, run_trade, s1_sides, s2_short
+from research.tbs_shadow.registration_v4 import S1C_WING_DELTA
+from research.tbs_shadow.simulate import Chain, Side, run_trade, s1_delta_wing_sides, s1_sides, s2_short
 
 
 def variant_sides(ch: Chain, strategy: str, which: str, ms: int, spot: float) -> tuple[list[Side] | None, str]:
     if strategy == "S1":
+        if which == "WING_DELTA":  # tbs.v4 S1c: wings at the recorded 0.15-delta strikes
+            return s1_delta_wing_sides(ch, ms, spot, S1C_WING_DELTA)
+        if which != "BOTH":
+            raise ValueError(f"unknown S1 wing rule {which!r}")
         return s1_sides(ch, ms, spot)
     w = S2_WING_STRIKES * STRIKE_STEP
     sides: list[Side] = []
@@ -83,10 +88,10 @@ def boot_interval(xs: Sequence[float], *, seed: int = SEED, draws: int = DRAWS,
     return round(means[lo_i], 4), round(means[hi_i], 4)
 
 
-def verdict(xs: Sequence[float]) -> tuple[str, tuple[float, float] | None]:
+def verdict(xs: Sequence[float], confidence: float = CONFIDENCE) -> tuple[str, tuple[float, float] | None]:
     if len(xs) < MIN_SESSIONS:
-        return "INSUFFICIENT", (boot_interval(xs) if len(xs) >= 2 else None)
-    lo, hi = boot_interval(xs)
+        return "INSUFFICIENT", (boot_interval(xs, confidence=confidence) if len(xs) >= 2 else None)
+    lo, hi = boot_interval(xs, confidence=confidence)
     return ("PASS" if lo > 0 else "FAIL" if hi < 0 else "UNCLEAR"), (lo, hi)
 
 
@@ -105,11 +110,11 @@ def _stats(rows: Sequence[dict[str, Any]]) -> dict[str, Any]:
             "median_r_rupees": round(statistics.median(r["r"] for r in rows), 2)}
 
 
-def summarise(rows: Sequence[dict[str, Any]]) -> dict[str, Any]:
+def summarise(rows: Sequence[dict[str, Any]], confidence: float = CONFIDENCE) -> dict[str, Any]:
     traded = [r for r in rows if r["outcome"] == "TRADED"]
     judged = [r for r in traded if r["judged"]]
     seen = [r for r in traded if not r["judged"]]
-    v, interval = verdict([r["net_r"] for r in judged if r["net_r"] is not None])
+    v, interval = verdict([r["net_r"] for r in judged if r["net_r"] is not None], confidence)
     by_dte = {str(d): _stats([r for r in traded if r["dte"] == d]) for d in sorted({r["dte"] for r in traded})}
     no_data: dict[str, int] = {}
     for r in rows:
@@ -120,26 +125,28 @@ def summarise(rows: Sequence[dict[str, Any]]) -> dict[str, Any]:
 
 
 def run(chains: Sequence[Chain], f: Fills, *, data: dict[str, Any] | None = None, variants: Variants = VARIANTS,
-        version: str = STUDY_VERSION) -> dict[str, Any]:
+        version: str = STUDY_VERSION, confidence: float = CONFIDENCE) -> dict[str, Any]:
     """tbs.v2 by default; tbs.v3 = ``run(..., variants=registration_v3.VARIANTS, version="tbs.v3")`` (the
-    judgement, its first session and everything else are the same)."""
+    judgement, its first session and everything else are the same); tbs.v4 adds S1c and its Bonferroni
+    ``confidence`` counts six variants."""
     per: dict[str, list[dict[str, Any]]] = {name: [] for name in variants}
     for ch in sorted(chains, key=lambda c: c.day):
         for name, row in run_session(ch, f, variants).items():
             per[name].append(row)
     return {"study": version, "shadow_only": True, "lots": LOTS, "lot": f.lot,
-            "judged_from": EVAL_FIRST_SESSION.isoformat(), "data": data or {},
-            "summary": {name: summarise(rows) for name, rows in per.items()}, "sessions": per}
+            "judged_from": EVAL_FIRST_SESSION.isoformat(), "confidence": confidence, "data": data or {},
+            "summary": {name: summarise(rows, confidence) for name, rows in per.items()}, "sessions": per}
 
 
 def render(rep: dict[str, Any]) -> list[str]:
     out = [f"TBS shadow ({rep['study']}): 1 lot per trade, rupees and R; judged only from {rep['judged_from']} "
            f"(earlier sessions SEEN); SHADOW ONLY (no order)", ""]
+    conf = f"{100 * rep.get('confidence', CONFIDENCE):.4g}%"
     for name, s in rep["summary"].items():
         j, sn = s["judged"], s["seen"]
         iv = s["interval_mean_r"]
         out.append(f"{name}: {s['verdict']} (judged n {j['n']} of {MIN_SESSIONS} needed"
-                   + (f", mean R {j['mean_r']}, {CONFIDENCE:.0%} interval {iv}" if j["n"] else "") + ")")
+                   + (f", mean R {j['mean_r']}, {conf} interval {iv}" if j["n"] else "") + ")")
         for label, st in (("judged", j), ("SEEN", sn)):
             if st["n"]:
                 out.append(f"  {label}: n {st['n']}, total Rs {st['total']:,.0f}, mean Rs {st['mean']:,.0f}, "

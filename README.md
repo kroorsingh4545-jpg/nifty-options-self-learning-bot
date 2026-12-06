@@ -358,7 +358,7 @@ a message and does nothing.
 4. `archive-quotes` copies the bot's **raw 5-second** option and market quotes into the research database before
    the bot's 30-day purge (no Upstox call; read-only);
 5. `tbs-shadow` runs the pre-registered TBS shadow simulators S1 (09:20 iron butterfly) and S2 (13:30 far-OTM
-   credit spreads) on the archived quotes, 1 lot per variant in rupees and R (`docs/tbs-shadow-v3-preregistration.md`;
+   credit spreads) on the archived quotes, 1 lot per variant in rupees and R (`docs/tbs-shadow-v4-preregistration.md`;
    research only, never an order, no Upstox call), saved to `logs\research\tbs-shadow-YYYY-MM-DD.txt`;
 6. `data-quality` audits what the bot recorded today and saves it to `logs\research\data-quality-YYYY-MM-DD.txt`
    (see *Data quality* in `docs/research.md`);
