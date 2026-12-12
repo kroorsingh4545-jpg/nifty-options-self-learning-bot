@@ -21,6 +21,7 @@ from research.collect.pcr_oi import (
     download_pcr_oi,
     import_saved,
     insights,
+    pcr_reject_reason,
     trading_days,
 )
 from research.config import PcrOiSection, load_research_config
@@ -317,6 +318,29 @@ async def test_incomplete_empty_and_copied_days_are_rejected_and_retried(store: 
     src.oi[date(2026, 12, 1)] = oi_data(3)
     res = await run(store, src, s=SHORT)
     assert res.calls == 2 and len(res.saved) == 2
+
+
+@pytest.mark.parametrize(("last", "complete"), [("15:40", True), ("15:45", True), ("15:59", True),
+                                                ("15:39", False), ("14:30", False)])
+def test_a_day_is_complete_when_its_last_bucket_is_at_or_after_15_40(last: str, complete: bool) -> None:
+    # 8-10 Dec 2026: Upstox published buckets up to 15:45 and the old "== 15:40" rule rejected full days.
+    reason = pcr_reject_reason(pcr_data(26000.0, last=last), [], S)
+    if complete:
+        assert reason is None
+    else:
+        assert reason == f"incomplete day (last bucket {last}, need 15:40 or later)"
+
+
+async def test_a_day_ending_at_15_45_is_downloaded_and_saved(store: ResearchStore) -> None:
+    src = FakeAnalytics(pcr={date(2026, 11, 30): pcr_data(26000.0, last="15:45"),
+                             date(2026, 12, 1): pcr_data(26100.0, last="14:30")},  # really stops early
+                        oi={date(2026, 11, 30): oi_data(1), date(2026, 12, 1): oi_data(2)})
+    res = await run(store, src, s=SHORT)
+    assert store.pcr_saved_days() == {date(2026, 11, 30)}
+    assert any("pcr 2026-11-30" in m and "09:15-15:45" in m for m in res.saved)
+    assert res.rejected == ["pcr 2026-12-01 (exp 2026-12-01): incomplete day (last bucket 14:30, need 15:40 or later)"]
+    row = store.con.execute("SELECT last_time, points FROM pcr_days WHERE session_date='2026-11-30'").fetchone()
+    assert tuple(row) == ("15:45", len(minutes("15:45")))
 
 
 async def test_at_most_twelve_calls_per_run(store: ResearchStore) -> None:

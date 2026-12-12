@@ -81,7 +81,7 @@ class PcrOiSection(_Frozen):
     max_calls: int = Field(default=12, ge=1, le=30)  # per run (2 per day)
     min_gap_seconds: float = Field(default=1.2, ge=1.0, le=10.0)  # between two calls
     bucket_interval: int = Field(default=1, ge=1, le=60)  # PCR bucket, minutes
-    complete_at: time = time(15, 40)  # a PCR day is complete only when its last bucket is this time ...
+    complete_at: time = time(15, 40)  # a PCR day is complete only when its last bucket is at or after this ...
     ready_at: time = time(15, 40)  # ... so today is fetched only from this time on
     copy_check_points: int = Field(default=30, ge=5, le=120)  # same first N spot values as the previous day = copy
     # The close (spot_closing_price) is never used when it jumped away from the last spot before 15:30
