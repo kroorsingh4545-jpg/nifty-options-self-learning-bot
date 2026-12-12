@@ -19,7 +19,7 @@ Rules (``research.yaml`` ``pcr_oi``):
   stops the run. Any other API error skips that request; it is tried again on
   the next run.
 * A reply is rejected (not saved, tried again next run) when it is empty, when
-  the PCR day is incomplete (last bucket not ``complete_at``), or when it is a
+  the PCR day is incomplete (last bucket before ``complete_at``), or when it is a
   copy of the previous saved day (same first ``copy_check_points`` spot values;
   for OI the same strike table).
 * The close: Upstox's ``spot_closing_price`` is kept as ``api_close`` but used
@@ -172,8 +172,10 @@ def pcr_reject_reason(data: Mapping[str, Any] | None, previous_spots: Sequence[f
     if not pts:
         return "no data (outside Upstox's ~2-week window, or not published yet)"
     last = str(pts[-1]["time"])
-    if last != s.complete_at.strftime("%H:%M"):
-        return f"incomplete day (last bucket {last}, need {s.complete_at:%H:%M})"
+    # Complete = the last bucket is AT OR AFTER complete_at (Upstox may publish up to 15:45 or later).
+    # "HH:MM" strings compare in time order, as everywhere in this module.
+    if last < s.complete_at.strftime("%H:%M"):
+        return f"incomplete day (last bucket {last}, need {s.complete_at:%H:%M} or later)"
     sig = tuple(_f(p.get("spot_price")) for p in pts[:s.copy_check_points])
     if previous_spots and sig == tuple(previous_spots[:s.copy_check_points]):
         return "same spot path as the previous saved day (a holiday copy?)"

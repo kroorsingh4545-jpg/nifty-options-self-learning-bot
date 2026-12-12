@@ -344,7 +344,7 @@ a message and does nothing.
    so a missed evening is caught up). At most 12 calls, 1.2 s apart, never retried; it stops at the first
    HTTP 401 / 403 / 429. Weekends and the NSE holidays in `config/settings.yaml` are skipped (for a holiday
    Upstox silently returns the previous day); if a year has no holiday list it refuses instead of guessing.
-   A day is kept only when it is complete (last bucket 15:40), not empty and not a copy of the previous day;
+   A day is kept only when it is complete (last bucket 15:40 or later), not empty and not a copy of the previous day;
    otherwise it is tried again on the next run. **The close is checked:** if it is more than 0.25 % away from
    both the 15:29 spot and the 15:00-15:29 average spot, the day is marked `CLOSE FLAGGED` and Upstox's closing
    price is kept only as `api_close`, never as `close` (30 Nov 2026: 25,971.55 at 15:29, average 25,964.89,

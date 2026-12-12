@@ -55,7 +55,7 @@ pcr_oi:
   max_calls: 12                     # per run (2 per day); stops at the first HTTP 401 / 403 / 429
   min_gap_seconds: 1.2              # between two calls
   bucket_interval: 1                # PCR bucket, minutes
-  complete_at: "15:40"              # a PCR day is kept only when its last bucket is 15:40 ...
+  complete_at: "15:40"              # a PCR day is kept only when its last bucket is 15:40 or later ...
   ready_at: "15:40"                 # ... so today is fetched only after 15:40
   copy_check_points: 30             # same first 30 spot values as the previous saved day = a copy (holiday), rejected
   max_close_jump_pct: 0.25          # close > 0.25 % from BOTH the 15:29 spot and the 15:00-15:29 average spot
