@@ -68,8 +68,12 @@ websocket:
   reconnect_base_seconds: 1
   reconnect_max_seconds: 60
   max_reconnect_attempts: 20     # then FAILED (kill-switch trigger in Phase 3)
+  reconnect_fast_attempts: 4     # the first 4 waits are capped at reconnect_fast_max_seconds ...
+  reconnect_fast_max_seconds: 2  # ... then the normal exponential backoff continues
   heartbeat_interval_seconds: 15
-  heartbeat_timeout_seconds: 10
+  heartbeat_timeout_seconds: 20  # no pong this long AND no message meanwhile -> reconnect (data = proof of life)
+  silence_timeout_seconds: 12    # market data: no message this long while NSE_INDEX + NSE_FO are NORMAL_OPEN -> reconnect
+  close_timeout_seconds: 2       # never wait longer than this to close a dead socket (Upstox sends no close frame)
   stale_after_seconds: 10        # connected but silent this long -> data marked stale
   subscribe_chunk_size: 100
   market_data_mode: full         # ltpc | full | option_greeks | full_d30
