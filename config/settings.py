@@ -162,8 +162,16 @@ class WebSocketSection(_Frozen):
     reconnect_base_seconds: PositiveFloat = 1.0
     reconnect_max_seconds: PositiveFloat = 60.0
     max_reconnect_attempts: PositiveInt = 20
+    # The first few waits are capped lower so a short drop recovers quickly (later ones grow as before).
+    reconnect_fast_attempts: int = Field(default=4, ge=0, le=10)
+    reconnect_fast_max_seconds: PositiveFloat = 2.0
     heartbeat_interval_seconds: PositiveFloat = 15.0
-    heartbeat_timeout_seconds: PositiveFloat = 10.0
+    # A late pong only drops the connection when no message arrived while waiting for it.
+    heartbeat_timeout_seconds: PositiveFloat = 20.0
+    # Market data: no message at all for this long while NSE_INDEX and NSE_FO are NORMAL_OPEN -> reconnect.
+    silence_timeout_seconds: float = Field(default=12.0, gt=0.0, le=120.0)
+    # Closing a dead socket never waits longer than this (Upstox sends no close frame).
+    close_timeout_seconds: float = Field(default=2.0, gt=0.0, le=10.0)
     stale_after_seconds: PositiveFloat = 10.0
     subscribe_chunk_size: int = Field(default=100, ge=1, le=500)
     market_data_mode: MarketDataMode = "full"

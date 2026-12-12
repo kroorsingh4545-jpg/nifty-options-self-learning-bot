@@ -10,8 +10,16 @@ Lifecycle of a ``ResilientStream``::
 
 * The authorized ``wss://`` URL is single-use, so it is re-requested (through
   the rate-limited REST client) on every connect.
-* Heartbeat: a ping is sent every ``heartbeat_interval``; no pong within
-  ``heartbeat_timeout`` drops the connection and triggers a reconnect.
+* Heartbeat: a ping is sent every ``heartbeat_interval``. No pong within
+  ``heartbeat_timeout`` drops the connection and triggers a reconnect, unless a
+  message arrived while waiting (data is proof of life: 9 Dec 2026 showed
+  Upstox answering pings late while the feed kept flowing).
+* Silence (market data only): no message at all for ``silence_timeout`` while
+  the feed reports NSE_INDEX and NSE_FO ``NORMAL_OPEN`` drops the connection, so
+  a dead feed is found within about that time during the session.
+* Closing a dead socket waits at most ``close_timeout``, then the transport is
+  aborted (Upstox sends no close frame; the library would wait 10 s).
+* Every failed connect attempt is logged with its error type.
 * At most ONE market-data and ONE portfolio stream may run per process
   (Upstox allows 2 connections per user on the normal plan).
 * ``MarketDataStream`` remembers every subscription and re-subscribes all of
@@ -24,6 +32,7 @@ import asyncio
 import contextlib
 import json
 import random
+import re
 import uuid
 from collections import defaultdict
 from collections.abc import Awaitable, Callable, Iterable, Sequence
@@ -62,7 +71,21 @@ class HeartbeatTimeout(ConnectionError):
     pass
 
 
+class FeedSilenceTimeout(ConnectionError):
+    pass
+
+
 _ACTIVE_KINDS: set[str] = set()
+_URL = re.compile(r"wss?://\S+", re.IGNORECASE)
+
+# Market data must flow while these segments are in normal trading (from the feed's own market_info).
+SILENCE_WATCH_SEGMENTS: tuple[str, ...] = ("NSE_INDEX", "NSE_FO")
+OPEN_STATUS = "NORMAL_OPEN"
+
+
+def _safe_error(exc: BaseException) -> str:
+    """Error text for logs, with any (single-use, authorized) feed URL removed."""
+    return _URL.sub("<url>", str(exc))[:200]
 
 
 async def default_connector(url: str) -> StreamConnection:  # pragma: no cover - real network
@@ -96,6 +119,7 @@ class ResilientStream:
         self.reconnect_attempts = 0
         self.connect_count = 0
         self.messages_received = 0
+        self.late_pongs = 0  # pongs that missed heartbeat_timeout while data kept arriving (connection kept)
         self.message_errors = 0  # messages that failed to decode / handle
         self.last_message_at: float | None = None
         self.last_error: str | None = None
@@ -158,8 +182,10 @@ class ResilientStream:
         while not self._stopped:
             self._set_state(StreamState.CONNECTING if first else StreamState.RECONNECTING)
             first = False
+            phase, started = "authorize", self._clock.monotonic()
             try:
                 url = await self._authorize()
+                phase = "connect"
                 conn = await self._connector(url)
             except AuthError as exc:
                 self.last_error = str(exc)
@@ -167,6 +193,10 @@ class ResilientStream:
                 return
             except Exception as exc:
                 self.last_error = f"connect failed: {type(exc).__name__}"
+                log.warning("websocket connect attempt failed",
+                            extra={"stream": self.kind, "attempt": self.reconnect_attempts + 1, "phase": phase,
+                                   "error_type": type(exc).__name__, "error": _safe_error(exc),
+                                   "elapsed_s": round(self._clock.monotonic() - started, 2)})
                 if not await self._wait_before_reconnect():
                     return
                 continue
@@ -186,8 +216,7 @@ class ResilientStream:
                 log.warning("websocket connection lost", extra={"stream": self.kind, "error": self.last_error})
             finally:
                 self._conn = None
-                with contextlib.suppress(Exception):  # closing a dead socket may fail
-                    await conn.close()
+                await self._close_quickly(conn)
             if self._stopped:
                 break
             self.on_disconnected()
@@ -205,25 +234,41 @@ class ResilientStream:
             self._set_state(StreamState.FAILED)
             return False
         self._set_state(StreamState.RECONNECTING)
-        delay = backoff_delay(
-            self.reconnect_attempts, self.settings.reconnect_base_seconds, self.settings.reconnect_max_seconds,
-            rng=self._rng,
-        )
+        s = self.settings
+        cap = s.reconnect_max_seconds
+        if self.reconnect_attempts < s.reconnect_fast_attempts:
+            cap = min(cap, s.reconnect_fast_max_seconds)
+        delay = backoff_delay(self.reconnect_attempts, s.reconnect_base_seconds, cap, rng=self._rng)
         self.reconnect_attempts += 1
         await self._clock.sleep(delay)
         return not self._stopped
 
-    async def _serve(self, conn: StreamConnection) -> None:
-        reader = asyncio.create_task(self._read_loop(conn))
-        heart = asyncio.create_task(self._heartbeat_loop(conn))
+    async def _close_quickly(self, conn: StreamConnection) -> None:
+        """Close, but never wait more than ``close_timeout``: then abort the transport (no close frame comes)."""
         try:
-            done, _ = await asyncio.wait({reader, heart}, return_when=asyncio.FIRST_COMPLETED)
+            await asyncio.wait_for(conn.close(), self.settings.close_timeout_seconds)
+        except asyncio.CancelledError:
+            raise
+        except Exception as exc:  # TimeoutError, or closing a dead socket failed
+            abort = getattr(getattr(conn, "transport", None), "abort", None)
+            if callable(abort):
+                with contextlib.suppress(Exception):
+                    abort()
+            log.info("websocket closed without handshake",
+                     extra={"stream": self.kind, "error_type": type(exc).__name__, "aborted": callable(abort)})
+
+    async def _serve(self, conn: StreamConnection) -> None:
+        tasks = [asyncio.create_task(self._read_loop(conn)), asyncio.create_task(self._heartbeat_loop(conn))]
+        if self.watches_silence:
+            tasks.append(asyncio.create_task(self._silence_loop()))
+        try:
+            done, _ = await asyncio.wait(tasks, return_when=asyncio.FIRST_COMPLETED)
             for task in done:
                 task.result()  # re-raise the failure that ended the connection
         finally:
-            for task in (reader, heart):
+            for task in tasks:
                 task.cancel()
-            await asyncio.gather(reader, heart, return_exceptions=True)
+            await asyncio.gather(*tasks, return_exceptions=True)
 
     async def _read_loop(self, conn: StreamConnection) -> None:
         while True:
@@ -238,20 +283,43 @@ class ResilientStream:
                               extra={"stream": self.kind, "message_errors": self.message_errors})
 
     async def _heartbeat_loop(self, conn: StreamConnection) -> None:
+        timeout = self.settings.heartbeat_timeout_seconds
         while True:
             await self._clock.sleep(self.settings.heartbeat_interval_seconds)
+            seen = self.messages_received
             waiter = await conn.ping()
             try:
-                await asyncio.wait_for(asyncio.ensure_future(waiter), self.settings.heartbeat_timeout_seconds)
+                await asyncio.wait_for(asyncio.ensure_future(waiter), timeout)
             except TimeoutError:
-                raise HeartbeatTimeout(f"no pong within {self.settings.heartbeat_timeout_seconds}s") from None
+                if self.messages_received > seen:  # the socket is alive: Upstox is only slow to pong
+                    self.late_pongs += 1
+                    log.warning("websocket pong late but data still arriving; connection kept",
+                                extra={"stream": self.kind, "timeout_s": timeout, "late_pongs": self.late_pongs,
+                                       "messages_meanwhile": self.messages_received - seen})
+                    continue
+                raise HeartbeatTimeout(f"no pong within {timeout}s and no message meanwhile") from None
+
+    # Silence watchdog (market data during the session) ---------------------
+    watches_silence = False
+
+    def silence_watch_active(self) -> bool:
+        """True while data must be flowing (only market data, while the market is open)."""
+        return False
+
+    async def _silence_loop(self) -> None:
+        limit = self.settings.silence_timeout_seconds
+        step = min(0.5, limit / 4)
+        while True:
+            await self._clock.sleep(step)
+            age = self.last_message_age()
+            if age is not None and age > limit and self.silence_watch_active():
+                raise FeedSilenceTimeout(f"no message for {age:.1f}s while the market is open")
 
     async def stop(self) -> None:
         self._stopped = True
         conn = self._conn
         if conn is not None:
-            with contextlib.suppress(Exception):
-                await conn.close()
+            await self._close_quickly(conn)
 
     # Hooks ---------------------------------------------------------------
     async def on_connected(self, conn: StreamConnection) -> None:
@@ -275,6 +343,14 @@ class SubscriptionLimitError(ValueError):
 
 class MarketDataStream(ResilientStream):
     kind = "market_data"
+    watches_silence = True
+
+    def silence_watch_active(self) -> bool:
+        # From the feed's own market_info (sent on every connect and at each change): holiday-proof, and off
+        # before 09:15 / after 15:30 when quiet instruments may legitimately send nothing. Nothing subscribed
+        # (e.g. at start-up) means no ticks are expected: never reconnect for that.
+        return bool(self.subscriptions) and all(
+            self.market_status.get(seg) == OPEN_STATUS for seg in SILENCE_WATCH_SEGMENTS)
 
     def __init__(self, *, on_ticks: Callable[[list[Tick]], None] | None = None, **kwargs: Any) -> None:
         super().__init__(**kwargs)
