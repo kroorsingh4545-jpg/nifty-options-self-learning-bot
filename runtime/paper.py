@@ -49,7 +49,7 @@ from config import hard_limits
 from config.settings import BotConfig
 from core.autonomy import may_auto_deploy_paper
 from core.clock import IST, ClockOffset, now_ist
-from core.enums import AutonomyLevel, EvidenceSource, TradingMode, UpstoxTokenType
+from core.enums import AutonomyLevel, EvidenceSource, RiskSeverity, TradingMode, UpstoxTokenType
 from core.event_bus import Topic
 from data.market_data import MarketDataService
 from data.storage.bootstrap import sync_strategies
@@ -58,7 +58,7 @@ from data.storage.repositories import Repositories
 from data.websocket_manager import WebSocketManager
 from learning.autonomy_source import persisted_autonomy
 from learning.deployment_controller import DeploymentController, VersionInUse
-from monitoring.alerts import AlertLogHandler, AlertSink
+from monitoring.alerts import Alert, AlertKind, AlertLogHandler, AlertSink
 from monitoring.json_logger import get_logger
 from monitoring.telegram import TelegramAlertSink, TelegramBotApi
 from runtime.bot import TradingBot
@@ -276,6 +276,8 @@ class RiskHooks:
 
     on_auth_failure: Callable[[str], None]
     on_circuit_trip: Callable[[Any], None]
+    #: the feed's silence watchdog is off because market-status names are unknown (None: known again)
+    on_feed_status_problem: Callable[[str | None], None] | None = None
 
 
 @dataclass
@@ -304,6 +306,8 @@ def upstox_connections(cfg: BotConfig, hooks: RiskHooks) -> MarketConnections:
     md = MarketDataService(stale_after_seconds=cfg.settings.websocket.stale_after_seconds, rest=rest,
                            snapshot_debounce_seconds=cfg.settings.broker.debounce_seconds)
     feed = WebSocketManager(authorizer=rest, market_data=md, settings=cfg.settings.websocket, enable_portfolio=False)
+    if hooks.on_feed_status_problem is not None:
+        feed.market.add_status_problem_listener(hooks.on_feed_status_problem)
 
     index_key = cfg.settings.instruments.nifty_index_key
     ws = cfg.settings.websocket
@@ -495,6 +499,22 @@ class PaperSession:
             log.critical("Upstox rate-limit circuit locked before the bot was ready",
                          extra={"category": str(category)})
 
+    def _on_feed_status_problem(self, problem: str | None) -> None:
+        """WARNING alert (Telegram too) when the feed's silence watchdog is off
+        because Upstox market-status names are unknown. The stream has already
+        logged the WARNING; nothing is sent when the names are known again."""
+        if problem is None:
+            return
+        notify = self.bot.stack.notify if self.bot is not None else None
+        if notify is None:
+            return
+        notify.send(Alert(RiskSeverity.WARNING, "Feed silence watchdog OFF",
+                          f"Upstox market-status names are unknown ({problem}), so the "
+                          f"{self.yaml_cfg.settings.websocket.silence_timeout_seconds:g}s silence reconnect is off. "
+                          "The kill switch still fires after "
+                          f"{self.yaml_cfg.risk.kill_switch.websocket_disconnect_grace_seconds:g}s without fresh "
+                          "market data during market hours.", kind=AlertKind.ERROR))
+
     async def _subscribe(self, add: set[str], remove: set[str]) -> None:
         assert self.conn is not None
         if remove:
@@ -578,7 +598,8 @@ class PaperSession:
         log.warning("PAPER session strategy versions", extra={
             "autonomy": self.autonomy.value,
             "versions": {sid: f"{v.version} [{v.source}]" for sid, v in self.versions.items()}})
-        self.conn = conn = self._connections(self.cfg, RiskHooks(self._on_auth_failure, self._on_circuit_trip))
+        self.conn = conn = self._connections(self.cfg, RiskHooks(self._on_auth_failure, self._on_circuit_trip,
+                                                                 self._on_feed_status_problem))
         broker = create_broker(self.cfg, quotes=conn.market_data.get, now_fn=self._now)
         bot = TradingBot(self.cfg, repos=repos, broker=broker, market_data=conn.market_data, source=conn.source,
                          subscriber=self._subscribe, now_fn=self._now, alert_sinks=self._alert_sinks,

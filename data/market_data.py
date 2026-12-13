@@ -47,6 +47,8 @@ class MarketDataService:
         self._lag: dict[str, deque[float]] = {}
         # instrument -> (last live price, when that price first arrived)
         self._price_since: dict[str, tuple[float, datetime]] = {}
+        #: when the last live (non-snapshot) tick of ANY instrument was accepted (kill switch: silent feed)
+        self.last_live_at: datetime | None = None
 
     def add_listener(self, fn: Callable[[Tick], object]) -> None:
         self._listeners.append(fn)
@@ -64,6 +66,7 @@ class MarketDataService:
             return
         self._latest[tick.instrument_key] = tick
         if not tick.is_snapshot:
+            self.last_live_at = self._now()
             self._stale.discard(tick.instrument_key)
             lag = (tick.received_at - tick.exchange_time).total_seconds()
             self._lag.setdefault(tick.instrument_key, deque(maxlen=LAG_SAMPLES)).append(lag)

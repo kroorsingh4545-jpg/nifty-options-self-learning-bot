@@ -22,9 +22,10 @@ order, it checks:
 10. position size from budget, premium, stop distance and margin
 
 Monitors translate infrastructure failures into kill-switch triggers:
-WebSocket down beyond the grace period (or FAILED / AUTH_FAILED), auth
-failure, rate-limit circuit lock, repeated API failures, abnormal spread on a
-held contract.
+WebSocket down beyond the grace period (or FAILED / AUTH_FAILED), no fresh
+market data for the same period during market hours even while the feed is
+connected (``check_market_data_silence``), auth failure, rate-limit circuit
+lock, repeated API failures, abnormal spread on a held contract.
 """
 
 from __future__ import annotations
@@ -139,6 +140,7 @@ class RiskManager:
         strategy_status_fn: Callable[[str], StrategyStatus],
         cost_fn: CostFn | None = None,
         now_fn: Callable[[], datetime] = now_ist,
+        last_live_fn: Callable[[], datetime | None] | None = None,
     ) -> None:
         self.cfg = cfg
         self.guard = guard
@@ -154,6 +156,11 @@ class RiskManager:
         self._ks_cfg = ks
         self._api_failures = 0
         self._ws_timer: asyncio.Task[None] | None = None
+        # Silent-feed monitor: armed once the market-data stream first connects (never re-armed by a
+        # reconnect, so a feed that keeps reconnecting without data cannot keep postponing the kill).
+        self._last_live = last_live_fn
+        self._md_first_connected: datetime | None = None
+        self._md_state: str = "IDLE"
 
     # ------------------------------------------------------------------ #
     # Session time
@@ -275,6 +282,10 @@ class RiskManager:
     def on_stream_state(self, kind: str, old: object, new: object) -> None:
         """Wire to WebSocketManager.add_status_listener."""
         state = getattr(new, "value", str(new))
+        if kind == "market_data":
+            self._md_state = state
+            if state == "CONNECTED" and self._md_first_connected is None:
+                self._md_first_connected = self._now()
         if state == "AUTH_FAILED":
             self.kill_switch.trigger(KillReason.AUTH_FAILURE, f"{kind} websocket authentication failed")
         elif state == "FAILED":
@@ -299,6 +310,42 @@ class RiskManager:
 
         with contextlib.suppress(RuntimeError):
             self._ws_timer = asyncio.get_running_loop().create_task(_expire())
+
+    def check_market_data_silence(self) -> bool:
+        """Kill (WEBSOCKET_DISCONNECT) when no fresh live tick has arrived for
+        ``websocket_disconnect_grace_seconds`` during market hours, even though
+        the feed is (or keeps getting) CONNECTED. Call every second or two.
+
+        Only on NSE trading days between market open and close (holidays and
+        weekends from the configured calendar), and only once the market-data
+        stream has connected at least once. The silence is measured from the
+        last live tick, the market open, or the first connection, whichever is
+        latest; a reconnect does NOT restart it. Returns True if it fired."""
+        if self._last_live is None or self._md_first_connected is None:
+            return False
+        now = self._now()
+        session = self.cfg.settings.market_session
+        if not session.is_open(now):
+            return False
+        opened = now.replace(hour=session.market_open.hour, minute=session.market_open.minute, second=0,
+                             microsecond=0)
+        since = max(x for x in (self._last_live(), opened, self._md_first_connected) if x is not None)
+        silent = (now - since).total_seconds()
+        limit = self._ks_cfg.websocket_disconnect_grace_seconds
+        if silent <= limit:
+            return False
+        active = self.kill_switch.global_event
+        if active is not None and not active.day_scoped:
+            return False  # already blocked until a human resets it (a daily-loss kill is escalated below)
+        state = self._md_state
+        where = ("feed CONNECTED but" if state == "CONNECTED"
+                 else f"feed {state} (reconnects do not reset this);")
+        log.warning("market data silent during market hours", extra={"silent_seconds": round(silent, 1),
+                                                                     "limit_seconds": limit, "state": state})
+        self.kill_switch.trigger(KillReason.WEBSOCKET_DISCONNECT,
+                                 f"market data: {where} no fresh tick for {silent:.0f}s during market hours "
+                                 f"(limit {limit:.0f}s)")
+        return True
 
     def on_auth_failure(self, reason: str) -> None:
         self.kill_switch.trigger(KillReason.AUTH_FAILURE, reason)

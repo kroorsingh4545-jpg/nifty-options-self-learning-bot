@@ -257,6 +257,19 @@ def _tick_from_feed(key: str, feed: Any, is_snapshot: bool, fallback_ts: datetim
     )
 
 
+#: segment status names this build's feed proto knows (anything else is reported as UNKNOWN_<number>)
+KNOWN_MARKET_STATUSES: frozenset[str] = frozenset(pb.MarketStatus.keys())
+
+
+def _status_name(value: int) -> str:
+    """A status number the proto does not define (Upstox added one) must not
+    break the whole message: it becomes ``UNKNOWN_<number>``."""
+    try:
+        return str(pb.MarketStatus.Name(value))
+    except ValueError:
+        return f"UNKNOWN_{value}"
+
+
 def decode_feed_response(payload: bytes) -> tuple[str, list[Tick], dict[str, str]]:
     """Decode one binary market-feed message.
 
@@ -271,5 +284,5 @@ def decode_feed_response(payload: bytes) -> tuple[str, list[Tick], dict[str, str
         tick = _tick_from_feed(key, feed, msg_type == "initial_feed", fallback)
         if tick is not None:
             ticks.append(tick)
-    segments = {seg: pb.MarketStatus.Name(st) for seg, st in msg.marketInfo.segmentStatus.items()}
+    segments = {seg: _status_name(st) for seg, st in msg.marketInfo.segmentStatus.items()}
     return msg_type, ticks, segments

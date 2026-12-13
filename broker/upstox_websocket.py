@@ -16,7 +16,12 @@ Lifecycle of a ``ResilientStream``::
   Upstox answering pings late while the feed kept flowing).
 * Silence (market data only): no message at all for ``silence_timeout`` while
   the feed reports NSE_INDEX and NSE_FO ``NORMAL_OPEN`` drops the connection, so
-  a dead feed is found within about that time during the session.
+  a dead feed is found within about that time during the session. If the
+  feed's market-status names are not the ones this build knows (a watched
+  segment missing, or a status the proto does not define), the watchdog is
+  off: that is logged as a WARNING and reported to status-problem listeners
+  (the PAPER session sends a Telegram alert), once per change. The kill
+  switch's own silent-feed check uses the bot's calendar, not these names.
 * Closing a dead socket waits at most ``close_timeout``, then the transport is
   aborted (Upstox sends no close frame; the library would wait 10 s).
 * Every failed connect attempt is logged with its error type.
@@ -41,7 +46,7 @@ from typing import Any
 
 from broker.broker_interface import StreamConnection
 from broker.errors import AuthError, ConnectionLimitError
-from broker.upstox_mapping import decode_feed_response, parse_order_update
+from broker.upstox_mapping import KNOWN_MARKET_STATUSES, decode_feed_response, parse_order_update
 from broker.upstox_rate_limiter import Clock, RealClock, backoff_delay
 from config.settings import MarketDataMode, WebSocketSection
 from core.models import OrderUpdate, Tick
@@ -356,6 +361,8 @@ class MarketDataStream(ResilientStream):
         super().__init__(**kwargs)
         self.subscriptions: dict[str, str] = {}
         self.market_status: dict[str, str] = {}
+        self.status_problem: str | None = None
+        self._status_problem_listeners: list[Callable[[str | None], None]] = []
         self._tick_listeners: list[Callable[[list[Tick]], None]] = [on_ticks] if on_ticks else []
         self._reconnect_listeners: list[Callable[[], None]] = []
         self.sent_requests: int = 0
@@ -364,6 +371,44 @@ class MarketDataStream(ResilientStream):
 
     def add_tick_listener(self, fn: Callable[[list[Tick]], None]) -> None:
         self._tick_listeners.append(fn)
+
+    def add_status_problem_listener(self, fn: Callable[[str | None], None]) -> None:
+        """Called with the reason when the silence watchdog turns off because
+        market-status names are unknown, and with None when they are known again."""
+        self._status_problem_listeners.append(fn)
+
+    def status_names_problem(self) -> str | None:
+        """Why the market-status names keep the silence watchdog off, or None.
+        Judged only once the feed has sent its market status."""
+        if not self.market_status:
+            return None
+        missing = [seg for seg in SILENCE_WATCH_SEGMENTS if seg not in self.market_status]
+        unknown = {seg: st for seg in SILENCE_WATCH_SEGMENTS
+                   if (st := self.market_status.get(seg)) is not None and st not in KNOWN_MARKET_STATUSES}
+        parts = []
+        if missing:
+            parts.append(f"segment {', '.join(missing)} not in the feed's market status "
+                         f"(it sent: {', '.join(sorted(self.market_status))})")
+        if unknown:
+            parts.append("unknown status " + ", ".join(f"{seg}={st}" for seg, st in unknown.items()))
+        return "; ".join(parts) or None
+
+    def _check_status_names(self) -> None:
+        problem = self.status_names_problem()
+        if problem == self.status_problem:
+            return
+        self.status_problem = problem
+        if problem is not None:
+            log.warning("market-data silence watchdog OFF: Upstox market-status names unknown",
+                        extra={"stream": self.kind, "problem": problem, "market_status": dict(self.market_status)})
+        else:
+            log.info("market-status names known again: the silence watchdog follows the market status",
+                     extra={"stream": self.kind, "market_status": dict(self.market_status)})
+        for fn in list(self._status_problem_listeners):
+            try:
+                fn(problem)
+            except Exception:
+                log.exception("market-status problem listener failed", extra={"stream": self.kind})
 
     def add_reconnect_listener(self, fn: Callable[[], None]) -> None:
         """Called after a re-subscription that follows a reconnect."""
@@ -445,6 +490,7 @@ class MarketDataStream(ResilientStream):
             self.market_status.update(segments)
             if changed:
                 log.info("market status update", extra={"stream": self.kind, "segments": changed})
+            self._check_status_names()
         if ticks:
             self.ticks_received += len(ticks)
             if self._first_tick_pending:

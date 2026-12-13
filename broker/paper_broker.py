@@ -209,6 +209,11 @@ class PaperBroker(Broker):
             return None
         return tick
 
+    def has_fresh_quote(self, instrument_key: str) -> bool:
+        """True when a MARKET order for this instrument would NOT be rejected
+        for "no fresh market data" right now (the same test ``place_order`` uses)."""
+        return self._fresh_quote(instrument_key) is not None
+
     # ------------------------------------------------------------------ #
     # Validation
     # ------------------------------------------------------------------ #

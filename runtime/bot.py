@@ -562,6 +562,8 @@ class TradingBot:
         sch.every("reconcile", ex.reconcile_interval_seconds, lambda: s.reconciler.reconcile("periodic"))
         sch.every("recenter", 30, self.recenter_universe)
         sch.every("control", 1, self.control.tick)
+        # kill switch: connected but silent market feed during market hours (no-op until the feed connects)
+        sch.every("market_data_silence", 2, s.risk.check_market_data_silence)
         sch.daily("start_of_day", time(9, 0), lambda: self.start_of_day(self._now().date()))
         return sch
 

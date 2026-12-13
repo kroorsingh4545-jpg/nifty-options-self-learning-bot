@@ -111,7 +111,8 @@ def build_stack(
 
     risk = RiskManager(cfg, guard=guard, kill_switch=kill_switch, trades=positions, quote_fn=market_data.get,
                        is_fresh_fn=market_data.is_fresh, strategy_status_fn=status_of,
-                       cost_fn=lambda q, e, x: charges.round_trip(q, e, x), now_fn=now_fn)
+                       cost_fn=lambda q, e, x: charges.round_trip(q, e, x), now_fn=now_fn,
+                       last_live_fn=lambda: market_data.last_live_at)
     positions.on_tick_checked = risk.check_spread
     reconciler = Reconciler(broker=broker, repos=repos, orders=orders, positions=positions, kill_switch=kill_switch,
                             api_result=risk.record_api_result,
@@ -125,6 +126,8 @@ def build_stack(
     # Tick routing: the paper broker fills resting orders first, then local monitoring.
     if isinstance(broker, PaperBroker):
         market_data.add_listener(broker.on_tick)
+        # PAPER only: a kill-switch exit without a fresh price waits for one (stop kept) instead of being refused.
+        positions.exit_price_ready = broker.has_fresh_quote
     market_data.add_listener(positions.on_tick)
 
     controls = OperatorControls(cfg, repos=repos, kill_switch=kill_switch, guard=guard, positions=positions,
