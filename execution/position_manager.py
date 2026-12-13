@@ -133,6 +133,10 @@ class ManagedTrade:
     partial_in_progress: bool = False
     partial_exits: int = 0
     escalate_exit: ExitReason | None = None  # stop/target hit while a partial exit was running
+    # PAPER kill-switch exit waiting for the first fresh price (no quote when the kill fired); the protective
+    # stop stays in place meanwhile. Cleared when the deferred exit is sent, or dropped at square-off end.
+    # In memory only: not restored after a restart (the restored stop protects; no automatic exit).
+    deferred_exit: ExitReason | None = None
     # serialises protective-stop placement and cancellation (resting-SELL invariant)
     protect_lock: asyncio.Lock = field(default_factory=asyncio.Lock, repr=False, compare=False)
     tasks: set[asyncio.Task[None]] = field(default_factory=set)
@@ -170,6 +174,9 @@ class PositionManager(OpenTradeCounter):
         self.guard = guard
         self._now = now_fn
         self.on_tick_checked = on_tick_checked  # e.g. RiskManager.check_spread
+        # PAPER only (set by build_stack for PaperBroker): would a MARKET exit for this instrument be accepted
+        # now? None (LIVE, tests without it) = never defer an exit.
+        self.exit_price_ready: Callable[[str], bool] | None = None
         self.trades: dict[str, ManagedTrade] = {}
         self._by_order: dict[str, str] = {}
         self._tasks: set[asyncio.Task[None]] = set()
@@ -465,6 +472,13 @@ class PositionManager(OpenTradeCounter):
                     if hit is not None:
                         self.request_exit(t, hit)
                 continue
+            if t.deferred_exit is not None and self.price_ready(t):
+                reason, t.deferred_exit = t.deferred_exit, None  # one attempt; a failure escalates as usual
+                log.warning("fresh price after a deferred kill-switch exit: exiting now",
+                            extra={"strategy_id": t.strategy_id, "trade": t.trade_uid, "reason": reason.value,
+                                   "ltp": tick.ltp, "qty": t.open_qty})
+                self.request_exit(t, reason)
+                continue
             if t.trailing.update(t.trail, tick.ltp):
                 self.repos.trades.update(t.trade_uid, stop_loss=t.stop)
                 self._sync_position(t)
@@ -667,11 +681,60 @@ class PositionManager(OpenTradeCounter):
             elif t.status is TradeStatus.OPEN and t.open_qty > 0 and t.protective_order_id is None and protect:
                 await self._place_protective_stop(t)
 
-    async def exit_all(self, reason: ExitReason, strategy_id: str | None = None) -> bool:
-        trades = self.open_trades(strategy_id)
+    async def exit_all(self, reason: ExitReason, strategy_id: str | None = None,
+                       skip: frozenset[str] = frozenset()) -> bool:
+        """Exit every open trade of the scope except those in ``skip`` (deferred exits)."""
+        trades = [t for t in self.open_trades(strategy_id) if t.trade_uid not in skip]
         results = await asyncio.gather(*(self.exit_trade(t.trade_uid, reason) for t in trades),
                                        return_exceptions=True)
         return all(r is True for r in results)
+
+    # ------------------------------------------------------------------ #
+    # Deferred exits (PAPER kill switch without a fresh price)
+    # ------------------------------------------------------------------ #
+    def price_ready(self, t: ManagedTrade) -> bool:
+        """False only in PAPER when a MARKET exit would be rejected for lack of a
+        fresh quote. LIVE (no ``exit_price_ready``) is always ready: never deferred."""
+        ready = self.exit_price_ready
+        if ready is None or self.mode is not TradingMode.PAPER:
+            return True
+        return bool(ready(t.instrument.instrument_key))
+
+    def defer_exit(self, t: ManagedTrade, reason: ExitReason) -> None:
+        """Mark the exit PENDING until the first fresh price, and keep the trade
+        protected: the resting stop is kept (or placed again if it is missing)."""
+        if t.status is not TradeStatus.OPEN or (t.open_qty <= 0 and t.entry_complete):
+            return
+        new = t.deferred_exit is None
+        if new:
+            t.deferred_exit = reason
+        protect = self.cfg.settings.execution.use_exchange_stop_orders
+        if protect and t.entry_complete and t.open_qty > 0 and t.protective_order_id is None \
+                and not t.exit_in_progress:
+            self._spawn(t, self._place_protective_stop(t))
+        if not new:
+            return
+        # WARNING, not CRITICAL: the kill-switch handler sends one CRITICAL alert for all pending exits.
+        log.warning("exit PENDING: no fresh price; the protective stop stays and the exit is sent on the first "
+                    "fresh price", extra={"strategy_id": t.strategy_id, "trade": t.trade_uid, "reason": reason.value,
+                                          "qty": t.open_qty, "stop": t.stop,
+                                          "protective_order": t.protective_order_id})
+
+    def deferred_exits(self, strategy_id: str | None = None) -> list[ManagedTrade]:
+        return [t for t in self.open_trades(strategy_id) if t.deferred_exit is not None]
+
+    def drop_deferred_exits(self, why: str) -> list[str]:
+        """Stop waiting for a fresh price (square-off end). The trades stay
+        open with their stops; the square-off escalation handles them."""
+        dropped = []
+        for t in self.deferred_exits():
+            t.deferred_exit = None
+            dropped.append(t.trade_uid)
+        if dropped:
+            # the square-off escalation (SQUARE-OFF INCOMPLETE + kill) is the alert for what is still open
+            log.warning("pending exits given up at square-off end: positions stay open with their stops",
+                        extra={"trades": dropped, "why": why})
+        return dropped
 
     def _spawn(self, t: ManagedTrade, coro: Coroutine[Any, Any, Any]) -> None:
         task: asyncio.Task[None] = asyncio.get_running_loop().create_task(coro)

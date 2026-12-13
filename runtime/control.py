@@ -29,6 +29,7 @@ Command rules:
   telegram for the Telegram menu). A Telegram RESET_KILL_SWITCH is re-checked
   here, when it runs: refused unless the feed has been connected and stable
   for ``alerts.telegram.menu.stable_feed_seconds`` (``feed_stability``).
+  A Telegram EXIT_POSITION is refused unless the bot runs in PAPER mode.
 """
 
 from __future__ import annotations
@@ -40,7 +41,7 @@ from datetime import datetime
 from typing import TYPE_CHECKING, Any
 
 from core.clock import now_ist
-from core.enums import AutonomyLevel, ControlCommandStatus, ControlCommandType
+from core.enums import AutonomyLevel, ControlCommandStatus, ControlCommandType, TradingMode
 from core.event_bus import Topic
 from core.masking import DEFAULT_MASKER
 from core.mode_controller import LivePreconditions
@@ -201,6 +202,8 @@ class ControlService:
         if c is ControlCommandType.EXIT_POSITION:
             if not cmd.target:
                 return ControlResult(False, "EXIT_POSITION needs a trade id")
+            if source == "telegram" and bot.repos.mode is not TradingMode.PAPER:
+                return ControlResult(False, "exits from Telegram are PAPER-only")
             return await controls.exit_position(cmd.operator, cmd.target, cmd.note)
         if c in (ControlCommandType.ENGINE_START, ControlCommandType.ENGINE_PAUSE, ControlCommandType.ENGINE_STOP):
             if bot.engine is None:

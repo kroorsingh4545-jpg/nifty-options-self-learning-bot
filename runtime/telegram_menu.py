@@ -28,7 +28,14 @@ Safety rules:
   reconciliation first, strategies re-activated the same way).
 * After a WEBSOCKET_DISCONNECT kill, once the feed has been stable for
   ``stable_feed_seconds``, one message says so with a Reset button. Nothing
-  is reset automatically.
+  is reset automatically. With positions open it says "Exit first, then
+  Reset" and carries one "Exit <symbol>" button per open position.
+* An EXIT FAILED alert is followed by a message with the same "Exit
+  <symbol>" buttons (at most one such message per ``EXIT_OFFER_MIN_SECONDS``).
+* Exit buttons (and the menu's "Exit one position") only exist, and only
+  act, in PAPER mode: each opens the usual "Are you sure? Yes / No" prompt
+  for that one position, re-checked on Yes, then queued as EXIT_POSITION
+  (the control plane refuses a Telegram exit outside PAPER too).
 * Everything runs in its own tasks, reads only published state, and catches
   every error: a slow, failing or unreachable Telegram never blocks, slows or
   crashes trading. Button presses are rate limited.
@@ -80,6 +87,11 @@ MIN_EMPTY_POLL_SECONDS = 1.0
 LOG_LINES = 15
 LOG_TAIL_BYTES = 256 * 1024
 IMPORTANT_LEVELS = frozenset({"WARNING", "ERROR", "CRITICAL"})
+EXIT_FAILED_TITLE = "EXIT FAILED"  # OrderManager.escalate_exit_failure
+EXIT_OFFER_MIN_SECONDS = 15.0
+MAX_EXIT_BUTTONS = 10
+PAPER_ONLY = "Exits from Telegram are PAPER-only. Nothing was changed."
+PAPER = "PAPER"
 
 
 def menu_buttons() -> Buttons:
@@ -156,6 +168,7 @@ class TelegramMenu:
         self._pending: dict[str, Pending] = {}
         self._presses: deque[float] = deque()
         self._recovered: set[str] = set()
+        self._exit_offer_at: float | None = None
         self._tasks: set[asyncio.Task[None]] = set()
         self._closing = False
         self.offset: int | None = None
@@ -170,6 +183,9 @@ class TelegramMenu:
     async def start(self) -> None:
         self._spawn(self._poll_loop(), "telegram-menu-poll")
         self._spawn(self._watch_loop(), "telegram-menu-watch")
+        add = getattr(self.bot.stack.notify, "add", None)  # the stack's alert fan-out
+        if callable(add):
+            add(self)  # sees EXIT FAILED alerts (send() below never blocks or raises)
         log.warning("telegram menu started (outbound long-polling; only the configured chat is answered)")
 
     def _spawn(self, coro: Coroutine[Any, Any, None], name: str) -> None:
@@ -179,6 +195,9 @@ class TelegramMenu:
 
     async def aclose(self) -> None:
         self._closing = True
+        remove = getattr(self.bot.stack.notify, "remove", None)
+        if callable(remove):
+            remove(self)
         for t in list(self._tasks):
             t.cancel()
         for t in list(self._tasks):
@@ -528,6 +547,57 @@ class TelegramMenu:
         ref = self._remember(p)
         await self.api.send(f"{prompt}\n\nAre you sure?", [[("Yes", f"y:{ref}"), ("No", f"n:{ref}")]])
 
+    def paper_exits(self) -> bool:
+        """Exit buttons exist and act only in PAPER mode."""
+        return str(self.bot.cfg.mode.value) == PAPER and str(self.bot.repos.mode.value) == PAPER
+
+    def exit_buttons(self) -> Buttons:
+        """One "Exit <symbol>" button per open PAPER position (a random
+        reference to a position choice, confirmed with Yes / No next)."""
+        if not self.paper_exits():
+            return []
+        rows: Buttons = []
+        for t in self.bot.stack.positions.open_trades()[:MAX_EXIT_BUTTONS]:
+            if t.open_qty <= 0:
+                continue
+            ref = self._remember(Pending("choose_exit", self._clock(), target=t.trade_uid))
+            rows.append([(f"Exit {t.instrument.trading_symbol} · qty {t.open_qty}", f"x:{ref}")])
+        return rows
+
+    # AlertSink: only EXIT FAILED matters here ------------------------------
+    def send(self, alert: Any) -> None:
+        """Called by the stack's alert fan-out from trading code: never blocks
+        or raises; the offer is sent from its own task."""
+        try:
+            if getattr(alert, "title", None) != EXIT_FAILED_TITLE or self._closing or self.disabled \
+                    or not self.paper_exits():
+                return
+            now = self._clock()
+            if self._exit_offer_at is not None and now - self._exit_offer_at < EXIT_OFFER_MIN_SECONDS:
+                return
+            self._exit_offer_at = now
+            self._spawn(self._offer_exits_task(alert), "telegram-exit-offer")
+        except Exception:
+            log.exception("telegram exit offer not scheduled (trading is unaffected)")
+
+    async def _offer_exits_task(self, alert: Any) -> None:
+        try:
+            await self.offer_exits(alert)
+        except asyncio.CancelledError:
+            raise
+        except Exception:
+            log.exception("telegram exit offer failed (trading is unaffected)")
+
+    async def offer_exits(self, alert: Any) -> bool:
+        rows = self.exit_buttons()
+        if not rows:
+            return False
+        text = (f"EXIT FAILED: {getattr(alert, 'message', '')}\n\nOpen PAPER positions below. Tap one to exit it "
+                "at market (you will be asked to confirm).")
+        sent = await self.api.send(text, rows + [[("Menu", "v:menu")]])
+        log.warning("telegram: exit buttons offered after EXIT FAILED", extra={"sent": sent, "positions": len(rows)})
+        return sent
+
     def reset_check(self) -> tuple[bool, str]:
         """Telegram resets the GLOBAL kill only, and only on a stable feed."""
         ks = self.bot.stack.kill_switch
@@ -567,6 +637,9 @@ class TelegramMenu:
                             f"Reset the GLOBAL kill switch ({why})? Positions: {open_n}. Reconciliation runs first;"
                             " strategies are re-activated the same way as from the dashboard.")
         elif name == "exit":
+            if not self.paper_exits():
+                await self.api.send(PAPER_ONLY, MENU_BUTTON)
+                return
             trades = self.bot.stack.positions.open_trades()
             if not trades:
                 await self.api.send("No open positions.", MENU_BUTTON)
@@ -580,6 +653,9 @@ class TelegramMenu:
 
     async def _choose_exit(self, ref: str) -> None:
         p = self._take(ref, frozenset({"choose_exit"}))
+        if not self.paper_exits():
+            await self.api.send(PAPER_ONLY, MENU_BUTTON)
+            return
         if p is None or p.target is None:
             await self.api.send("That choice has expired. Open the menu again.", MENU_BUTTON)
             return
@@ -616,6 +692,9 @@ class TelegramMenu:
                 return
             cid = self._enqueue(ControlCommandType.RESET_KILL_SWITCH, operator, f"reset from Telegram ({why})")
         else:  # exit
+            if not self.paper_exits():
+                await self.api.send(PAPER_ONLY, MENU_BUTTON)
+                return
             t = self.bot.stack.positions.trades.get(p.target or "")
             if t is None or t.status is not TradeStatus.OPEN:
                 await self.api.send("That position is no longer open. Nothing was changed.", MENU_BUTTON)
@@ -649,8 +728,9 @@ class TelegramMenu:
             await self._sleep(0.5)
 
     async def wait_idle(self) -> None:
-        """Await result reports (tests)."""
-        pending = [t for t in self._tasks if t.get_name().startswith("telegram-result-")]
+        """Await result reports and exit offers (tests)."""
+        pending = [t for t in self._tasks
+                   if t.get_name().startswith("telegram-result-") or t.get_name() == "telegram-exit-offer"]
         if pending:
             await asyncio.gather(*pending, return_exceptions=True)
 
@@ -668,8 +748,13 @@ class TelegramMenu:
         if not ok:
             return False
         n = self.bot.stack.positions.open_trade_count()
-        sent = await self.api.send(f"Feed is back and stable. Positions: {n}. Tap Reset to resume",
-                                   [[("Reset kill switch", "c:reset")], [("Menu", "v:menu")]])
+        exits = self.exit_buttons() if n else []
+        if exits:
+            text = (f"Feed is back and stable. Positions: {n}. Exit first, then Reset: tap a position to exit it "
+                    "(you will be asked to confirm), then Reset to resume")
+        else:
+            text = f"Feed is back and stable. Positions: {n}. Tap Reset to resume"
+        sent = await self.api.send(text, exits + [[("Reset kill switch", "c:reset")], [("Menu", "v:menu")]])
         if sent:
             self._recovered.add(key)
             log.warning("telegram: feed recovery message sent (the bot does not reset itself)",

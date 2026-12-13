@@ -72,6 +72,14 @@ class FanoutAlertSink:
     def __init__(self, *sinks: AlertSink) -> None:
         self.sinks = list(sinks)
 
+    def add(self, sink: AlertSink) -> None:
+        if sink not in self.sinks:
+            self.sinks.append(sink)
+
+    def remove(self, sink: AlertSink) -> None:
+        if sink in self.sinks:
+            self.sinks.remove(sink)
+
     def send(self, alert: Alert) -> None:
         for s in self.sinks:
             try:

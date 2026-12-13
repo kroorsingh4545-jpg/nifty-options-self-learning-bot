@@ -305,12 +305,17 @@ class OrderManager:
             self._set_status(client_order_id, ack.status, ack.message)
         return self.get(client_order_id)
 
-    async def cancel_all(self, strategy_id: str | None = None, purposes: frozenset[OrderPurpose] | None = None) -> int:
+    async def cancel_all(self, strategy_id: str | None = None, purposes: frozenset[OrderPurpose] | None = None,
+                         keep: frozenset[str] = frozenset()) -> int:
+        """Cancel working orders of the scope; ``keep`` = client order ids left
+        working (the protective stops of exits deferred for a fresh price)."""
         n = 0
         for rec in self.repos.orders.list_open():
             if strategy_id is not None and rec.strategy_id != strategy_id:
                 continue
             if purposes is not None and rec.purpose not in purposes:
+                continue
+            if rec.client_order_id in keep:
                 continue
             await self.cancel(rec.client_order_id)
             n += 1
