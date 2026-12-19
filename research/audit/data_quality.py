@@ -44,6 +44,11 @@ What is checked:
 A day is CLEAN when every check is within the thresholds in
 ``research.yaml`` (``data_quality``). Thresholds are review aids, not
 trading rules: nothing here can change how the bot trades.
+
+Expiry days (owner 2026-12-19): on a NIFTY weekly expiry day (dte 0) every
+check still runs, with the same limits, and is reported, but the day is
+marked "EXPIRY - not counted": it neither breaks the clean-session streak
+nor adds to it (``consecutive_clean`` steps over it).
 """
 
 from __future__ import annotations
@@ -198,9 +203,11 @@ def day_quality(day: date, option_rows: Sequence[Row], market_rows: Sequence[Row
                 expected_option_contracts: int | None = None,
                 th: QualityThresholds = DEFAULT_THRESHOLDS,
                 core_band: CoreBand | None = None,
-                contracts: Mapping[str, tuple[float, date]] | None = None) -> dict[str, Any]:
+                contracts: Mapping[str, tuple[float, date]] | None = None,
+                expiry_day: bool = False) -> dict[str, Any]:
     """The quality report of one recorded session (JSON-ready). ``core_band`` with ``contracts``
-    (instrument key -> (strike, expiry)) limits the IV / spread checks to the core rows."""
+    (instrument key -> (strike, expiry)) limits the IV / spread checks to the core rows. An
+    ``expiry_day`` is checked in full but marked not counted for the clean-session streak."""
     first = next(iter(option_rows or market_rows), None)
     tz = _t(first["received_at"]).tzinfo if first is not None else None
     sess = _Session(day, th, tz)
@@ -292,14 +299,17 @@ def day_quality(day: date, option_rows: Sequence[Row], market_rows: Sequence[Row
     totals["signals_undecided"] = sum(1 for s in signals if not s.get("decided"))
     for s in (*opts.values(), *mkts.values()):
         del s["_slots"]
-    return {"day": day.isoformat(), "clean": not problems, "problems": problems, "warnings": warnings,
-            "totals": totals, "options": opts, "market": mkts}
+    return {"day": day.isoformat(), "clean": not problems, "expiry_day": expiry_day, "counted": not expiry_day,
+            "problems": problems, "warnings": warnings, "totals": totals, "options": opts, "market": mkts}
 
 
 def consecutive_clean(reports: Sequence[Mapping[str, Any]]) -> int:
-    """How many of the most recent days (in date order) were clean in a row."""
+    """How many of the most recent counted days (in date order) were clean in a row. A day
+    marked not counted (an expiry day) is stepped over: it neither breaks the run nor adds to it."""
     n = 0
     for rep in sorted(reports, key=lambda r: str(r["day"]), reverse=True):
+        if not rep.get("counted", True):
+            continue
         if not rep.get("clean"):
             break
         n += 1
@@ -312,7 +322,10 @@ def render_text(rep: Mapping[str, Any]) -> list[str]:
     def pct(x: Any) -> str:
         return "n/a" if x is None else f"{100 * x:.1f} %"
 
-    lines = [f"{rep['day']}: {'CLEAN' if rep['clean'] else 'PROBLEMS'} - {t['option_rows']:,} option rows "
+    status = "CLEAN" if rep["clean"] else "PROBLEMS"
+    if not rep.get("counted", True):
+        status = f"EXPIRY - not counted ({status})"
+    lines = [f"{rep['day']}: {status} - {t['option_rows']:,} option rows "
              f"({t['option_instruments']} contracts, window completeness {pct(t['option_window_completeness'])}), "
              f"{t['market_rows']:,} market rows, {t['signals']} signals",
              f"  missing: IV {pct(t['missing_iv_share'])}, Greeks {pct(t['missing_greeks_share'])}, "
