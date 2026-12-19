@@ -73,7 +73,7 @@ from config.settings import BotConfig, EffectiveRateLimits, WindowLimits
 from core.clock import IST, now_ist
 from core.enums import OrderSide, TradingMode
 from research.audit.daily_close import close_flags, use_minute_closes
-from research.audit.data_quality import QualityThresholds, consecutive_clean, day_quality, render_text
+from research.audit.data_quality import CoreBand, QualityThresholds, consecutive_clean, day_quality, render_text
 from research.breakout_strength.study import SRow
 from research.breakout_strength.study import render_text as render_breakout_strength
 from research.breakout_strength.study import run as run_breakout_strength
@@ -82,7 +82,14 @@ from research.collect.chain import SnapshotResult, capture_contracts, run_chain_
 from research.collect.history import BulkDownloadBlockedError, download_daily, download_minutes, ensure_outside_window
 from research.collect.pcr_oi import PcrOiRefusedError, PcrOiSummary, download_pcr_oi, import_saved
 from research.collect.quotes import summarize_recorded_quotes
-from research.config import BlockedWindow, ForecastSection, ResearchConfig, load_research_config
+from research.config import (
+    BlockedWindow,
+    DataQualitySection,
+    ForecastSection,
+    RecordingPeriod,
+    ResearchConfig,
+    load_research_config,
+)
 from research.day_filter.conditions import TERCILE_CONDITIONS, Cuts, DayFeatures, day_features, minutes_of, tercile_cuts
 from research.day_filter.conditions import buckets as day_buckets
 from research.day_filter.false_breakouts import HORIZONS as FB_HORIZONS
@@ -275,7 +282,8 @@ def _parser() -> argparse.ArgumentParser:
                     help="day(s) to audit (default: every recorded day)")
     dq.add_argument("--json", action="store_true", help="print JSON instead of text")
     dq.add_argument("--expected-contracts", type=int, default=None,
-                    help="option contracts the bot keeps subscribed (default: from the bot configuration)")
+                    help="option contracts the bot kept subscribed, for every day (default: per day, from "
+                         "research.yaml data_quality.recording_history and the bot configuration)")
     va = sub.add_parser("variants")
     va.add_argument("--day", type=date.fromisoformat, action="append", default=None,
                     help="session(s) to (re)compute (default: every session with archived option quotes)")
@@ -1531,18 +1539,39 @@ def _regime_validate(args: argparse.Namespace, cfg: BotConfig, rcfg: ResearchCon
     return 0
 
 
-def expected_option_contracts(cfg: BotConfig) -> int:
-    """Option contracts the bot keeps subscribed: nearest expiry ATM +/- strike_band and,
-    when recorded, the next expiry ATM +/- next_expiry_band (CE and PE each). Recording-only
-    wings widen the nearest expiry to ATM +/- near_expiry_wing_band."""
+def recorded_bands(cfg: BotConfig, history: Sequence[RecordingPeriod] = (),
+                   day: date | None = None) -> RecordingPeriod:
+    """The option bands recorded on ``day``: the first ``history`` period that covers it, else
+    the bot's current configuration (``until`` is then ``date.max``)."""
+    if day is not None:
+        for p in history:
+            if day <= p.until:
+                return p
     rec = cfg.settings.market_recording
-    near = cfg.settings.instruments.strike_band
-    if rec.enabled:
-        near = max(near, rec.near_expiry_wing_band)
-    n = 2 * (2 * near + 1)
-    if rec.enabled and rec.next_expiry_band > 0:
-        n += 2 * (2 * rec.next_expiry_band + 1)
+    return RecordingPeriod(until=date.max, strike_band=cfg.settings.instruments.strike_band,
+                           next_expiry_band=rec.next_expiry_band if rec.enabled else 0,
+                           near_expiry_wing_band=rec.near_expiry_wing_band if rec.enabled else 0)
+
+
+def expected_option_contracts(cfg: BotConfig, history: Sequence[RecordingPeriod] = (),
+                              day: date | None = None) -> int:
+    """Option contracts the bot kept subscribed (on ``day``, see ``recorded_bands``): nearest
+    expiry ATM +/- strike_band and, when recorded, the next expiry ATM +/- next_expiry_band
+    (CE and PE each). Recording-only wings widen the nearest expiry to ATM +/- near_expiry_wing_band."""
+    b = recorded_bands(cfg, history, day)
+    n = 2 * (2 * max(b.strike_band, b.near_expiry_wing_band) + 1)
+    if b.next_expiry_band > 0:
+        n += 2 * (2 * b.next_expiry_band + 1)
     return n
+
+
+def core_band_for(b: RecordingPeriod, q: DataQualitySection) -> CoreBand | None:
+    """The core band of a day recorded with bands ``b``; None when nothing wider was recorded
+    (every row is then core, exactly as before the wider recording)."""
+    next_core = min(b.next_expiry_band, q.core_next_expiry_band)
+    if b.near_expiry_wing_band <= b.strike_band and b.next_expiry_band <= next_core:
+        return None
+    return CoreBand(near_band=b.strike_band, next_band=next_core, strike_step=float(q.strike_step))
 
 
 def _data_quality(args: argparse.Namespace, cfg: BotConfig, rcfg: ResearchConfig, store: ResearchStore,
@@ -1564,13 +1593,17 @@ def _data_quality(args: argparse.Namespace, cfg: BotConfig, rcfg: ResearchConfig
     if not days:
         print("no recorded quotes in the trading database yet")
         return 1
+    contracts = {c.instrument_key: (c.strike, c.expiry) for c in _option_contracts(store, index_key)}
     reports = []
     for d in days:
         market = raw_quotes(trading, d, "market_quotes")
         futures = {str(r["instrument_key"]) for r in market} - {index_key, vix_key}
+        bands = recorded_bands(cfg, q.recording_history, d)
         rep = day_quality(d, raw_quotes(trading, d, "option_quotes"), market, recorded_signals(trading, d),
                           index_key=index_key, futures_keys=futures, vix_key=vix_key,
-                          expected_option_contracts=expected, th=th)
+                          expected_option_contracts=args.expected_contracts or expected_option_contracts(
+                              cfg, q.recording_history, d),
+                          th=th, core_band=core_band_for(bands, q), contracts=contracts)
         reports.append(rep)
         if not args.json:
             print("\n".join(render_text(rep)))
