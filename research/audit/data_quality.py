@@ -17,8 +17,17 @@ What is checked:
   are always subscribed, so each is checked on its own (share of session
   slots with a sample, the longest silence, and how many silences were
   long: one WebSocket reconnect is allowed, a run of them is not).
+  ``expected_option_contracts`` is what that day subscribed to (a day is
+  never measured against a later, wider recording).
 * missing fields: IV, Greeks, resting total buy / sell quantity, bid / ask
   (options)
+* core band (owner 2026-12-19): when the day recorded strikes beyond the core
+  band (``CoreBand``: nearest expiry ATM +/- ``near_band``, later expiries
+  ATM +/- ``next_band``, ATM from the NIFTY index at each row's receipt), the
+  missing-IV and abnormal-spread limits apply to the core rows only, with no
+  limit loosened; the far-OTM wing rows are measured the same way and
+  reported as warnings that never fail the day. Without a ``CoreBand`` every
+  row is core (days recorded before the wider band of 7 Dec 2026).
 * quote sanity: crossed quotes (bid > ask; on the NIFTY future a WARNING
   only, owner decision 2026-11-28: the Upstox snapshot of the future shows
   them on most days, so they are reported and never fail a day; on options
@@ -39,6 +48,7 @@ trading rules: nothing here can change how the bot trades.
 
 from __future__ import annotations
 
+from bisect import bisect_right
 from collections import defaultdict
 from collections.abc import Iterable, Mapping, Sequence
 from dataclasses import dataclass
@@ -71,6 +81,16 @@ class QualityThresholds:
 
 
 DEFAULT_THRESHOLDS = QualityThresholds()
+
+
+@dataclass(frozen=True)
+class CoreBand:
+    """The option rows the quality limits apply to: nearest expiry ATM +/- ``near_band``
+    strikes, later expiries ATM +/- ``next_band``. A held contract is always core."""
+
+    near_band: int
+    next_band: int
+    strike_step: float = 50.0
 
 
 def _t(v: Any) -> datetime:
@@ -124,6 +144,46 @@ def _instrument_stats(rows: Sequence[Row], th: QualityThresholds, sess: _Session
     }
 
 
+def split_core(day: date, option_rows: Sequence[Row], index_rows: Sequence[Row],
+               contracts: Mapping[str, tuple[float, date]], band: CoreBand) -> tuple[list[Row], list[Row]]:
+    """(core rows, wing rows). ATM is the NIFTY index price last received at or before the row
+    (the bot re-centres on it), rounded to ``strike_step``. A row that cannot be placed (unknown
+    contract, no index price) counts as core, so nothing escapes the limits by lack of data."""
+    marks = sorted((_t(r["received_at"]), float(r["ltp"])) for r in index_rows if r.get("ltp"))
+    if not marks:
+        return list(option_rows), []
+    times = [m[0] for m in marks]
+    keys = {str(r["instrument_key"]) for r in option_rows}
+    upcoming = sorted({contracts[k][1] for k in keys if k in contracts and contracts[k][1] >= day})
+    nearest = upcoming[0] if upcoming else None
+    core: list[Row] = []
+    wings: list[Row] = []
+    for r in option_rows:
+        meta = contracts.get(str(r["instrument_key"]))
+        if meta is None or r.get("held"):
+            core.append(r)
+            continue
+        strike, expiry = meta
+        i = max(0, bisect_right(times, _t(r["received_at"])) - 1)
+        atm = round(marks[i][1] / band.strike_step) * band.strike_step
+        away = round(abs(strike - atm) / band.strike_step)
+        limit = band.near_band if expiry == nearest else band.next_band
+        (core if away <= limit else wings).append(r)
+    return core, wings
+
+
+def _row_checks(rows: Sequence[Row], th: QualityThresholds) -> dict[str, float | int | None]:
+    """Missing-IV, abnormal-spread and stale-trade shares of a set of option rows."""
+    two_sided = [r for r in rows if r.get("bid") and r.get("ask") and r["ask"] >= r["bid"]]
+    wide = sum(1 for r in two_sided if 100 * (r["ask"] - r["bid"]) / ((r["ask"] + r["bid"]) / 2)
+               > th.abnormal_spread_pct)
+    stale = sum(1 for r in rows if (_t(r["received_at"]) - _t(r["exchange_time"])).total_seconds()
+                > th.stale_trade_seconds)
+    return {"rows": len(rows), "missing_iv_share": _share(sum(1 for r in rows if not r.get("iv")), len(rows)),
+            "abnormal_spread_share": _share(wide, sum(1 for r in rows if r.get("bid") and r.get("ask"))),
+            "stale_trade_share": _share(stale, len(rows))}
+
+
 def _by_key(rows: Iterable[Row]) -> dict[str, list[Row]]:
     out: dict[str, list[Row]] = defaultdict(list)
     for r in rows:
@@ -136,8 +196,11 @@ def _by_key(rows: Iterable[Row]) -> dict[str, list[Row]]:
 def day_quality(day: date, option_rows: Sequence[Row], market_rows: Sequence[Row], signals: Sequence[Row], *,
                 index_key: str, futures_keys: Iterable[str] = (), vix_key: str | None = None,
                 expected_option_contracts: int | None = None,
-                th: QualityThresholds = DEFAULT_THRESHOLDS) -> dict[str, Any]:
-    """The quality report of one recorded session (JSON-ready)."""
+                th: QualityThresholds = DEFAULT_THRESHOLDS,
+                core_band: CoreBand | None = None,
+                contracts: Mapping[str, tuple[float, date]] | None = None) -> dict[str, Any]:
+    """The quality report of one recorded session (JSON-ready). ``core_band`` with ``contracts``
+    (instrument key -> (strike, expiry)) limits the IV / spread checks to the core rows."""
     first = next(iter(option_rows or market_rows), None)
     tz = _t(first["received_at"]).tzinfo if first is not None else None
     sess = _Session(day, th, tz)
@@ -163,19 +226,38 @@ def day_quality(day: date, option_rows: Sequence[Row], market_rows: Sequence[Row
               f"option window completeness {window:.3f} < {th.min_completeness} "
               f"({filled:,} of {expected_option_contracts * sess.slots:,} contract-slots)")
     totals["option_window_completeness"] = window
+    if core_band is not None and contracts is not None:
+        core_rows, wing_rows = split_core(day, option_rows, _by_key(market_rows).get(index_key, []), contracts,
+                                          core_band)
+    else:
+        core_rows, wing_rows = list(option_rows), []
+    core, wing = _row_checks(core_rows, th), _row_checks(wing_rows, th)
+    scope = "options" if not wing_rows else "options (core band)"
+    totals["core_band"] = (None if core_band is None or contracts is None else
+                           {"near_band": core_band.near_band, "next_band": core_band.next_band})
+    totals["core_option_rows"], totals["wing_option_rows"] = core["rows"], wing["rows"]
     for field in ("missing_iv", "missing_greeks", "missing_tbq_tsq", "missing_bid_ask"):
-        share = _share(sum(s[field] for s in opts.values()), n_opt)
+        share = (core["missing_iv_share"] if field == "missing_iv"
+                 else _share(sum(s[field] for s in opts.values()), n_opt))
         totals[f"{field}_share"] = share
         if share is not None:
-            check(share <= th.max_missing_share, f"options: {field.removeprefix('missing_')} missing in "
-                                                 f"{share:.1%} of rows")
+            check(share <= th.max_missing_share, f"{scope if field == 'missing_iv' else 'options'}: "
+                                                 f"{field.removeprefix('missing_')} missing in {share:.1%} of rows")
     two_sided = sum(s["two_sided"] for s in opts.values())
     totals["ltp_outside_quote_share"] = _share(sum(s["ltp_outside_quote"] for s in opts.values()), two_sided)
-    totals["abnormal_spread_share"] = _share(sum(s["abnormal_spreads"] for s in opts.values()), two_sided)
+    totals["abnormal_spread_share"] = core["abnormal_spread_share"]
     check((totals["abnormal_spread_share"] or 0.0) <= th.max_abnormal_spread_share,
-          f"options: abnormal spreads in {(totals['abnormal_spread_share'] or 0):.1%} of quotes")
-    totals["stale_trade_share"] = _share(sum(s["stale_trades"] for s in opts.values()), n_opt)
+          f"{scope}: abnormal spreads in {(totals['abnormal_spread_share'] or 0):.1%} of quotes")
+    totals["stale_trade_share"] = core["stale_trade_share"]
     totals["duplicate_share"] = _share(sum(s["duplicates"] for s in opts.values()), n_opt)
+    for field in ("missing_iv_share", "abnormal_spread_share", "stale_trade_share"):
+        totals[f"wing_{field}"] = wing[field]
+    if wing_rows:  # far-OTM wings: measured with the same limits, reported only (owner 2026-12-19)
+        wiv, wsp = wing["missing_iv_share"] or 0.0, wing["abnormal_spread_share"] or 0.0
+        if wiv > th.max_missing_share:
+            warnings.append(f"wing rows (outside the core band): iv missing in {wiv:.1%} of {wing['rows']:,} rows")
+        if wsp > th.max_abnormal_spread_share:
+            warnings.append(f"wing rows (outside the core band): abnormal spreads in {wsp:.1%} of quotes")
     futures = set(futures_keys)
     for k, s in {**opts, **mkts}.items():
         if k in futures:  # owner decision 2026-11-28: a feed property of the future's snapshot, reported only
@@ -238,6 +320,12 @@ def render_text(rep: Mapping[str, Any]) -> list[str]:
              f"  last price outside bid/ask {pct(t['ltp_outside_quote_share'])}, abnormal spreads "
              f"{pct(t['abnormal_spread_share'])}, stale trades {pct(t['stale_trade_share'])}, "
              f"duplicates {pct(t['duplicate_share'])}, index clock offset {t['index_clock_offset_seconds']} s"]
+    if t.get("wing_option_rows"):
+        b = t.get("core_band") or {}
+        lines.append(f"  IV / spreads / stale above: core band (nearest ATM +/- {b.get('near_band')}, next ATM +/- "
+                     f"{b.get('next_band')}) {t['core_option_rows']:,} rows; wings (reported only) "
+                     f"{t['wing_option_rows']:,} rows: IV missing {pct(t['wing_missing_iv_share'])}, abnormal "
+                     f"spreads {pct(t['wing_abnormal_spread_share'])}, stale trades {pct(t['wing_stale_trade_share'])}")
     lines += [f"  - {p}" for p in rep["problems"][:25]]
     if len(rep["problems"]) > 25:
         lines.append(f"  ... and {len(rep['problems']) - 25} more")
@@ -245,4 +333,5 @@ def render_text(rep: Mapping[str, Any]) -> list[str]:
     return lines
 
 
-__all__ = ["DEFAULT_THRESHOLDS", "QualityThresholds", "consecutive_clean", "day_quality", "render_text"]
+__all__ = ["DEFAULT_THRESHOLDS", "CoreBand", "QualityThresholds", "consecutive_clean", "day_quality", "render_text",
+           "split_core"]

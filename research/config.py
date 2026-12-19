@@ -57,6 +57,16 @@ class ChainSection(_Frozen):
         return self
 
 
+class RecordingPeriod(_Frozen):
+    """The option bands the bot recorded up to and including ``until`` (a past bot
+    configuration): each day is measured against what it subscribed to."""
+
+    until: date
+    strike_band: int = Field(ge=1, le=25)  # instruments.strike_band
+    next_expiry_band: int = Field(ge=0, le=25)  # market_recording.next_expiry_band (0 = off)
+    near_expiry_wing_band: int = Field(default=0, ge=0, le=25)  # market_recording.near_expiry_wing_band
+
+
 class DataQualitySection(_Frozen):
     """Review thresholds for `data-quality` (never trading rules)."""
 
@@ -72,6 +82,21 @@ class DataQualitySection(_Frozen):
     max_clock_offset_seconds: float = Field(default=2.0, gt=0.0)
     edge_tolerance_seconds: float = Field(default=120.0, gt=0.0)
     clean_sessions_required: int = Field(default=10, ge=1, le=60)  # D1 exit criterion
+    # Core band: the IV / abnormal-spread limits apply to option rows within ATM +/- strike_band
+    # (nearest expiry) and ATM +/- core_next_expiry_band (next expiry), the strikes recorded
+    # before the wider recording of 7 Dec 2026. Rows outside (recording-only wings) are reported
+    # as warnings. On a day that recorded no wider band, every row is core.
+    core_next_expiry_band: int = Field(default=3, ge=0, le=25)
+    strike_step: int = Field(default=50, gt=0)  # NIFTY strike spacing, for "ATM +/- N strikes"
+    # Past recording bands, oldest first; a day after the last ``until`` uses the bot's current bands.
+    recording_history: tuple[RecordingPeriod, ...] = ()
+
+    @model_validator(mode="after")
+    def _history_order(self) -> DataQualitySection:
+        dates = [p.until for p in self.recording_history]
+        if dates != sorted(set(dates)):
+            raise ValueError("data_quality.recording_history must be in increasing, distinct `until` order")
+        return self
 
 
 class PcrOiSection(_Frozen):

@@ -47,6 +47,21 @@ data_quality:
   max_clock_offset_seconds: 2.0     # median NIFTY receipt - exchange time
   edge_tolerance_seconds: 120       # the index must be recorded within 2 minutes of the open and the close
   clean_sessions_required: 10       # D1 exit: this many clean sessions in a row
+  # IV and abnormal-spread limits apply to the CORE band only: nearest expiry ATM +/- strike_band
+  # and next expiry ATM +/- core_next_expiry_band (the strikes recorded before 7 Dec 2026). Wider
+  # recording-only rows (wings) are reported as warnings and never fail a day (owner 2026-12-19).
+  core_next_expiry_band: 3
+  strike_step: 50
+  # The bands each past day actually subscribed to (from config/settings.yaml git history), so a
+  # day is measured against its own contract-slots. Days after the last `until` use settings.yaml.
+  recording_history:
+    - until: "2026-11-15"           # before 7cf7c4b: ATM +/- 3, no next expiry
+      strike_band: 3
+      next_expiry_band: 0
+    - until: "2026-12-06"           # 7cf7c4b (15 Nov): ATM +/- 5 and next expiry +/- 3 = 36 contracts
+      strike_band: 5
+      next_expiry_band: 3
+    # from 7 Dec (7447732): nearest +/- 12 (wings) and next +/- 10 = 92 contracts, from settings.yaml
 
 # `pcr-oi` (daily-research step 2): Upstox 1-minute PCR + spot and end-of-day OI per strike of the
 # nearest NIFTY expiry, for every trading day in the last lookback_days not yet saved. Review data only.
