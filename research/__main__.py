@@ -1574,6 +1574,18 @@ def core_band_for(b: RecordingPeriod, q: DataQualitySection) -> CoreBand | None:
     return CoreBand(near_band=b.strike_band, next_band=next_core, strike_step=float(q.strike_step))
 
 
+def nifty_expiry_days(cfg: BotConfig, rcfg: ResearchConfig, store: ResearchStore, start: date, end: date) -> set[date]:
+    """NIFTY weekly expiry days (dte 0) in [start, end], from data already stored: research's
+    weekly-expiry rules on the session calendar (a holiday moves an expiry to the trading day
+    before), plus every expiry of the stored NIFTY option contracts. No Upstox call."""
+    nkey = rcfg.instruments.nifty_index_key
+    observed = store.observed_expiries(nkey)
+    cal = SessionCalendar.from_sessions(store.daily_sessions(nkey),
+                                        configured_holidays=cfg.settings.market_session.holidays)
+    ruled = {e.expiry for e in weekly_expiries(start, end, rcfg.weekly_expiry_rules, cal, observed=observed)}
+    return ruled | {d for d in observed if start <= d <= end}
+
+
 def _data_quality(args: argparse.Namespace, cfg: BotConfig, rcfg: ResearchConfig, store: ResearchStore,
                   trading: sqlite3.Connection) -> int:
     q = rcfg.data_quality
@@ -1594,6 +1606,7 @@ def _data_quality(args: argparse.Namespace, cfg: BotConfig, rcfg: ResearchConfig
         print("no recorded quotes in the trading database yet")
         return 1
     contracts = {c.instrument_key: (c.strike, c.expiry) for c in _option_contracts(store, index_key)}
+    expiry_days = nifty_expiry_days(cfg, rcfg, store, days[0], days[-1])
     reports = []
     for d in days:
         market = raw_quotes(trading, d, "market_quotes")
@@ -1603,19 +1616,22 @@ def _data_quality(args: argparse.Namespace, cfg: BotConfig, rcfg: ResearchConfig
                           index_key=index_key, futures_keys=futures, vix_key=vix_key,
                           expected_option_contracts=args.expected_contracts or expected_option_contracts(
                               cfg, q.recording_history, d),
-                          th=th, core_band=core_band_for(bands, q), contracts=contracts)
+                          th=th, core_band=core_band_for(bands, q), contracts=contracts,
+                          expiry_day=d in expiry_days)
         reports.append(rep)
         if not args.json:
             print("\n".join(render_text(rep)))
     streak = consecutive_clean(reports)
     summary = {"days": reports, "consecutive_clean": streak, "required": q.clean_sessions_required,
-               "expected_option_contracts": expected}
+               "expected_option_contracts": expected,
+               "expiry_days_not_counted": [r["day"] for r in reports if not r["counted"]]}
     body = json.dumps(summary, indent=1, default=str)
     store.save_report("data_quality", body)
     if args.json:
         print(body)
     else:
-        print(f"clean sessions in a row (most recent first): {streak} of {q.clean_sessions_required} required")
+        print(f"clean sessions in a row (most recent first): {streak} of {q.clean_sessions_required} required"
+              " (expiry days are checked but not counted)")
     return 0
 
 
