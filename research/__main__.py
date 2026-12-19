@@ -32,6 +32,7 @@ so may ``chain-schedule`` (about 5 calls per scheduled time);
     day-filter-study   Study S7: no-trade day filter (train 2022-24, test 2025-26) + ORB false breakouts; JSON stored
     day-gate --day D   Study S7 shadow gate: ALLOW / SKIP per strategy for one stored session (never blocks a trade)
     breakout-strength-study  Study S8: weak vs strong ORB breakouts (train 2022-24, test 2025-26); JSON stored
+    s9                 Study S9: honest ML direction test (validation stage; --final runs the 2026 TEST once)
     pricer-check       Study T1: the research option pricer vs archived option mids by DTE / moneyness; JSON stored
     mc-drawdown        Study T2: Monte Carlo drawdowns of assumed premium-selling shapes (synthetic); JSON stored
     tbs-shadow [--v3|--v2|--v1]  TBS S1 (09:20 iron fly) / S2 (13:30 far-OTM) SHADOW, tbs.v4 per 1 lot; no orders
@@ -127,9 +128,9 @@ from research.orb_study.data import (
     exclusion_reason,
     make_session,
 )
-from research.orb_study.options import Fills, Market, Pricer, our_exit_long
+from research.orb_study.options import Fills, Market, Pricer, approx_long_atm, our_exit_long
 from research.orb_study.registration import STUDY_E1
-from research.orb_study.setups import our_entries
+from research.orb_study.setups import Entry, our_entries
 from research.orb_study.study import Limits
 from research.orb_study.study import render_text as render_orb_study
 from research.orb_study.study import run as run_orb_study
@@ -153,6 +154,10 @@ from research.regime.shadow import RegimeContext, regime_rows
 from research.regime.validate import evaluate as validate_hypotheses
 from research.regime.validate import render_text as render_validation
 from research.reports.forecast_report import render_markdown
+from research.s9.features import DecisionRow as S9Row
+from research.s9.features import decision_rows as s9_decision_rows
+from research.s9.study import Dataset, final_stage, validation_stage
+from research.s9.study import render_markdown as render_s9
 from research.sessions import SessionCalendar, weekly_expiries
 from research.shadow.calibrate import ActualTrade
 from research.shadow.evidence import VolContext, evidence_rows, gap_weights, weekend_gap_weight
@@ -312,6 +317,10 @@ def _parser() -> argparse.ArgumentParser:
                      help="reproduce the s7.v1 run (its broader expiry correction); stored as s7_day_filter_study_v1")
     sub.add_parser("breakout-strength-study").add_argument("--json", action="store_true",
                                                            help="print JSON instead of text")
+    s9 = sub.add_parser("s9")
+    s9.add_argument("--json", action="store_true", help="print JSON instead of the Markdown report")
+    s9.add_argument("--final", action="store_true",
+                    help="run the pre-registered 2026 TEST (once: refused when a final S9 result is stored)")
     sub.add_parser("mc-drawdown").add_argument("--json", action="store_true", help="print JSON instead of text")
     sub.add_parser("pricer-check").add_argument("--json", action="store_true", help="print JSON instead of text")
     tbs = sub.add_parser("tbs-shadow")
@@ -753,6 +762,120 @@ def orb_study_fills(cfg: BotConfig, tick: float, lot: int) -> Fills:
 
     return Fills(quote=lambda mid: cm.quote(max(mid, tick), tick), charges=charges,
                  slippage=cm.slippage_ticks * tick, tick=tick, lot=lot)
+
+
+S9_FINAL_REPORT = "s9_final"
+
+
+def _s9_rows(cfg: BotConfig, rcfg: ResearchConfig, store: ResearchStore, *, before: date | None
+             ) -> tuple[list[S9Row], list[dict[str, str]], dict[str, int], dict[date, Session], Market]:
+    """S9 decision rows of every used session before ``before`` (PREREGISTRATION.md sections 2, 4, 5)."""
+    nkey, vkey = rcfg.instruments.nifty_index_key, rcfg.instruments.india_vix_key
+    q = ("SELECT start_time, open, high, low, close FROM minute_candles WHERE instrument_key = ? AND"
+         " interval_minutes = 1 AND complete = 1 AND start_time < ? ORDER BY start_time")
+    limit = f"{before.isoformat()}T00:00" if before is not None else "9999"
+    day_bars: dict[date, dict[time, tuple[float, float, float, float]]] = {}
+    for st, o, h, lo, c in store.con.execute(q, (nkey, limit)):
+        t = datetime.fromisoformat(str(st))
+        if time(9, 15) <= t.time() <= time(15, 29):  # stray pre-open / post-close bars are clipped first
+            day_bars.setdefault(t.date(), {})[t.time()] = (float(o), float(h), float(lo), float(c))
+    vix_bars: dict[date, dict[time, float]] = {}
+    for st, _o, _h, _lo, c in store.con.execute(q, (vkey, limit)):
+        t = datetime.fromisoformat(str(st))
+        vix_bars.setdefault(t.date(), {})[t.time()] = float(c)
+    min_bars = int(STUDY_E1["data"]["session"]["min_bars"])
+    flagged = close_flags(store, nkey, rcfg.forecast)
+    daily = _nifty_daily(store, nkey, rcfg.forecast)  # a flagged close is already the 15:29 one-minute close
+    closes = {d: float(c) for d, c in zip(daily["session_date"], daily["c"], strict=True)}
+    close_days = sorted(closes)
+    vd = pd.read_sql("SELECT session_date, close FROM daily_candles WHERE instrument_key = ? AND complete = 1"
+                     " ORDER BY session_date", store.con, params=(vkey,))
+    vix_close = {date.fromisoformat(str(x)): float(c) for x, c in zip(vd["session_date"], vd["close"], strict=True)}
+    vix_days = sorted(vix_close)
+
+    def before_day(days: list[date], values: dict[date, float], day: date) -> float | None:
+        i = bisect.bisect_left(days, day)
+        return values[days[i - 1]] if i > 0 else None
+
+    sessions = store.daily_sessions(nkey)
+    cal = SessionCalendar.from_sessions(sessions, configured_holidays=cfg.settings.market_session.holidays)
+    v = rcfg.volatility
+    shares = trailing_overnight_shares(daily, lookback=v.overnight_lookback_sessions,
+                                       reliable_from=rcfg.forecast.reliable_open_from,
+                                       default=v.default_overnight_share)
+    last = max(day_bars) if day_bars else date.today()
+    expiries = sorted(e.expiry for e in weekly_expiries(sessions[0], last + timedelta(days=14),
+                                                        rcfg.weekly_expiry_rules, cal,
+                                                        observed=store.observed_expiries(nkey)))
+
+    def expiry_of(day: date) -> date | None:
+        return next((e for e in expiries if e >= day), None)
+
+    def share(day: date) -> float:
+        return shares.get(day, v.default_overnight_share)
+
+    def weights(day: date, expiry: date) -> list[float]:
+        return gap_weights(day, expiry, cal.is_trading_day, weekend_gap_weight(v.weekend_variance_multiple,
+                                                                                share(day)))
+
+    orb = cfg.strategies.strategies["orb_options"]
+    mk = Market(expiry_of=expiry_of, gap_weights=weights, overnight_share=share, r=v.risk_free_rate,
+                q=v.dividend_yield, strike_step=orb.strike_selection.strike_step)
+    rows: list[S9Row] = []
+    skipped: list[dict[str, str]] = []
+    dropped = {"points": 0, "sessions_without_inputs": 0}
+    prepared: dict[date, Session] = {}
+    for day in sorted(day_bars):
+        why = exclusion_reason(day_bars[day], min_bars=min_bars)
+        if why is None and day in flagged:
+            why = "close-check: flagged Upstox daily close"
+        if why is not None:
+            skipped.append({"day": str(day), "reason": why})
+            continue
+        vprev = before_day(vix_days, vix_close, day)
+        s = make_session(day, day_bars[day], vix_bars.get(day), vprev)
+        exp = expiry_of(day)
+        dte = len(weights(day, exp)) if exp is not None else None
+        got, n_drop = s9_decision_rows(s, prev_close=before_day(close_days, closes, day), vix_prev_close=vprev, dte=dte)
+        if not got:
+            dropped["sessions_without_inputs"] += 1
+        dropped["points"] += n_drop
+        rows += got
+        prepared[day] = s
+    return rows, skipped, dropped, prepared, mk
+
+
+def _s9(args: argparse.Namespace, cfg: BotConfig, rcfg: ResearchConfig, store: ResearchStore) -> int:
+    """Study S9 (research/s9/PREREGISTRATION.md). Without --final, 2026 rows are never loaded."""
+    final = bool(args.final)
+    if final and store.latest_report(S9_FINAL_REPORT) is not None:
+        print("the S9 2026 TEST has already been run once (stored report s9_final); it is not run again")
+        return 1
+    test_from = date(2026, 1, 1)
+    rows, skipped, dropped, sessions, mk = _s9_rows(cfg, rcfg, store, before=None if final else test_from)
+    if not rows:
+        print("no NIFTY 1-minute history yet: run `python -m research history` first")
+        return 1
+    data = Dataset.of([r for r in rows if r.day < test_from])
+    if final:
+        fills = orb_study_fills(cfg, rcfg.shadow.option_tick_size, int(STUDY_E1["data"]["lot_size"]))
+
+        def trade_net(r: S9Row, direction: int) -> float | None:
+            s = sessions[r.day]
+            p = Pricer(s, r.m, mk)
+            if not p.ok:
+                return None
+            e = Entry("s9", 0, r.day, r.m, direction, r.spot, r.spot, r.spot, float(s.o[0]))
+            return float(approx_long_atm(e, direction * r.ret30, p, fills)["net"])
+
+        rep = final_stage(data, Dataset.of([r for r in rows if r.day >= test_from]), trade_net,
+                          skipped=skipped, dropped=dropped)
+    else:
+        rep = validation_stage(data, skipped=skipped, dropped=dropped)
+    body = json.dumps(rep, indent=1, default=str)
+    store.save_report(S9_FINAL_REPORT if final else "s9_validation", body)
+    print(body if args.json else render_s9(rep), end="" if not args.json else "\n")
+    return 0
 
 
 def _orb_study(args: argparse.Namespace, cfg: BotConfig, rcfg: ResearchConfig, store: ResearchStore) -> int:
@@ -1687,6 +1810,8 @@ def _dispatch(args: argparse.Namespace, cfg: BotConfig, rcfg: ResearchConfig, st
         return _day_filter_study(args, cfg, rcfg, store)
     if cmd == "breakout-strength-study":
         return _breakout_strength_study(args, cfg, rcfg, store)
+    if cmd == "s9":
+        return _s9(args, cfg, rcfg, store)
     if cmd == "mc-drawdown":
         return _mc_drawdown(args, store)
     if cmd == "pricer-check":
