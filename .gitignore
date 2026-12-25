@@ -46,3 +46,6 @@ data/*.bak*
 
 # Local scratch work and task reports (local only)
 scratch/
+
+# Local hand-made copies of the project / data (never commit; scripts\backup-data.bat writes to Documents)
+nifty-backup*/

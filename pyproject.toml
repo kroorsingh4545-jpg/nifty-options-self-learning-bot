@@ -89,7 +89,7 @@ ignore = ["S101"]  # assert is fine in tests
 python_version = "3.11"
 strict = true
 plugins = ["pydantic.mypy"]
-exclude = ["^tests/", "^\\.venv/", "^broker/proto/.*_pb2\\.py$"]
+exclude = ["^tests/", "^\\.venv/", "^broker/proto/.*_pb2\\.py$", "^nifty-backup[^/]*/"]  # last: local copies
 
 [[tool.mypy.overrides]]
 module = ["apscheduler.*", "plotly.*", "stable_baselines3.*", "gymnasium.*", "torch.*"]
