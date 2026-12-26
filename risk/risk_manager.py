@@ -298,6 +298,12 @@ class RiskManager:
             self._start_ws_grace_timer(kind)
 
     def _start_ws_grace_timer(self, kind: str) -> None:
+        """Kill (WEBSOCKET_DISCONNECT) when the feed is still down ``websocket_disconnect_grace_seconds`` after a
+        CONNECTED -> not-connected change, if the grace runs out during market hours: the same check as
+        ``check_market_data_silence`` (an NSE trading day between market open and close). Outside market hours or
+        on a holiday / weekend the drop is logged as a warning and the kill switch is not fired: Upstox closes the
+        market-data socket at about 15:35 every day, and on 22 Dec 2026 a slow reconnect fired a persistent kill
+        at 15:36. A reconnect in time cancels the timer, as before."""
         if self._ws_timer is not None:
             return
         grace = self._ks_cfg.websocket_disconnect_grace_seconds
@@ -305,6 +311,11 @@ class RiskManager:
         async def _expire() -> None:
             await asyncio.sleep(grace)
             self._ws_timer = None
+            now = self._now()
+            if not self.cfg.settings.market_session.is_open(now):
+                log.warning("websocket down outside market hours: kill switch not fired",
+                            extra={"stream": kind, "down_seconds": grace, "at": now.isoformat()})
+                return
             self.kill_switch.trigger(KillReason.WEBSOCKET_DISCONNECT,
                                      f"{kind} websocket down for more than {grace:.0f}s")
 
