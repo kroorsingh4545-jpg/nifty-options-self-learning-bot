@@ -33,6 +33,7 @@ so may ``chain-schedule`` (about 5 calls per scheduled time);
     day-gate --day D   Study S7 shadow gate: ALLOW / SKIP per strategy for one stored session (never blocks a trade)
     breakout-strength-study  Study S8: weak vs strong ORB breakouts (train 2022-24, test 2025-26); JSON stored
     s9                 Study S9: honest ML direction test (validation stage; --final runs the 2026 TEST once)
+    s10                Study S10: five rule changes vs the current rules (docs/research/S10-prereg.md)
     pricer-check       Study T1: the research option pricer vs archived option mids by DTE / moneyness; JSON stored
     mc-drawdown        Study T2: Monte Carlo drawdowns of assumed premium-selling shapes (synthetic); JSON stored
     tbs-shadow [--v3|--v2|--v1]  TBS S1 (09:20 iron fly) / S2 (13:30 far-OTM) SHADOW, tbs.v4 per 1 lot; no orders
@@ -57,6 +58,7 @@ import math
 import sqlite3
 import sys
 import time as clock
+from collections import Counter
 from collections.abc import Awaitable, Callable, Sequence
 from dataclasses import dataclass, replace
 from datetime import date, datetime, time, timedelta
@@ -120,6 +122,7 @@ from research.montecarlo.simulate import render as render_mc
 from research.montecarlo.simulate import run as run_mc
 from research.orb_study.data import (
     LAST_BAR,
+    SQUARE_OFF_BAR,
     Session,
     bar_close,
     bar_index,
@@ -158,15 +161,32 @@ from research.s9.features import DecisionRow as S9Row
 from research.s9.features import decision_rows as s9_decision_rows
 from research.s9.study import Dataset, final_stage, validation_stage
 from research.s9.study import render_markdown as render_s9
+from research.s10 import registration as S10
+from research.s10.engine import Candidate as S10Candidate
+from research.s10.engine import Limits as S10Limits
+from research.s10.engine import Outcome as S10Outcome
+from research.s10.engine import Policy as S10Policy
+from research.s10.engine import RunResult as S10RunResult
+from research.s10.engine import run as s10_run
+from research.s10.engine import size_qty as s10_size
+from research.s10.exits import BREAKEVEN_STOP as S10_BREAKEVEN_STOP
+from research.s10.exits import Prepared as S10Prepared
+from research.s10.exits import prepare as s10_prepare
+from research.s10.exits import resim_quotes as s10_resim
+from research.s10.exits import walk_estimated as s10_walk
+from research.s10.study import build as s10_build
+from research.s10.study import render_markdown as s10_render
 from research.sessions import SessionCalendar, weekly_expiries
 from research.shadow.calibrate import ActualTrade
 from research.shadow.evidence import VolContext, evidence_rows, gap_weights, weekend_gap_weight
 from research.shadow.report import evidence_summary, render_decisions, render_evidence, render_regime, summarize
 from research.shadow.report import render_text as render_shadow
-from research.shadow.rules import TradeRules
+from research.shadow.rules import Levels, TradeRules
+from research.shadow.run import SESSION_CLOSE as SHADOW_SESSION_CLOSE
 from research.shadow.run import ShadowInputs, evaluate
 from research.shadow.signals import from_log_records, from_table_rows, merge, parse_log_lines
-from research.shadow.simulate import Contract, Quote
+from research.shadow.simulate import Contract, Quote, select_contract
+from research.shadow.simulate import simulate as shadow_simulate
 from research.shadow.variant_rules import VARIANTS_VERSION
 from research.shadow.variants import VariantInputs, variant_a, variant_b
 from research.shadow.variants import render_text as render_variants
@@ -321,6 +341,7 @@ def _parser() -> argparse.ArgumentParser:
     s9.add_argument("--json", action="store_true", help="print JSON instead of the Markdown report")
     s9.add_argument("--final", action="store_true",
                     help="run the pre-registered 2026 TEST (once: refused when a final S9 result is stored)")
+    sub.add_parser("s10").add_argument("--json", action="store_true", help="print JSON instead of the Markdown report")
     sub.add_parser("mc-drawdown").add_argument("--json", action="store_true", help="print JSON instead of text")
     sub.add_parser("pricer-check").add_argument("--json", action="store_true", help="print JSON instead of text")
     tbs = sub.add_parser("tbs-shadow")
@@ -1394,6 +1415,312 @@ def _breakout_strength_study(args: argparse.Namespace, cfg: BotConfig, rcfg: Res
     return 0
 
 
+def s10_limits(cfg: BotConfig) -> S10Limits:
+    """The bot's day rules as plain values (the strictest of each strategy's and the per-strategy limits, as the
+    daily loss guard and the risk manager combine them)."""
+    rk = cfg.risk
+    sts = list(cfg.strategies.strategies.values())
+    return S10Limits(
+        risk_per_trade=min([rk.per_trade.max_risk_per_trade] + [s.sizing.risk_per_trade for s in sts]),
+        strategy_daily_loss=min([rk.per_strategy.max_daily_loss] + [s.risk.max_daily_loss for s in sts]),
+        max_trades_per_day=min([rk.per_strategy.max_trades_per_day] + [s.risk.max_trades_per_day for s in sts]),
+        max_open_per_strategy=min([rk.per_strategy.max_open_trades] + [s.risk.max_open_trades for s in sts]),
+        cooldown_minutes=max([rk.per_strategy.loss_cooldown_minutes] + [s.risk.loss_cooldown_minutes for s in sts]),
+        max_consecutive_losses=min([rk.per_strategy.max_consecutive_losses]
+                                   + [s.risk.max_consecutive_losses for s in sts]),
+        global_daily_loss=rk.global_.max_daily_loss, max_open_global=rk.global_.max_open_trades,
+        capital=min([rk.capital.per_strategy_capital] + [s.allocated_capital for s in sts]))
+
+
+@dataclass
+class _S10History:
+    sessions: dict[date, Session]
+    mk: Market
+    mk_next: Market
+    skipped: dict[str, str]
+    corrections: list[str]
+
+
+def _s10_history(cfg: BotConfig, rcfg: ResearchConfig, store: ResearchStore) -> _S10History | None:
+    """2022-2025 and 2026-12-18 on: sessions and the expiry calendar. S9's TEST period (2026-01-01 .. 2026-12-17)
+    of the 1-minute history is never loaded."""
+    nkey, vkey = rcfg.instruments.nifty_index_key, rcfg.instruments.india_vix_key
+    day_bars: dict[date, dict[time, tuple[float, float, float, float]]] = {}
+    vix_bars: dict[date, dict[time, float]] = {}
+    for a, b in ((S10.VERDICT_FROM, S10.VERDICT_TO), (S10.AFTER_S9_FROM, None)):
+        day_bars.update(_index_minutes(store, nkey, a, b))
+        vix_bars.update({dd: {t: x[3] for t, x in bars.items()}
+                         for dd, bars in _index_minutes(store, vkey, a, b).items()})
+    if not day_bars:
+        return None
+    assert not any(S10.S9_TEST_FROM <= dd <= S10.S9_TEST_TO for dd in day_bars), "S9 TEST history loaded"
+    min_bars = int(STUDY_E1["data"]["session"]["min_bars"])
+    flagged = close_flags(store, nkey, rcfg.forecast)
+    used: list[date] = []
+    skipped: dict[str, str] = {}
+    for dd in sorted(day_bars):
+        why = exclusion_reason(day_bars[dd], min_bars=min_bars)
+        if why is None and dd in flagged:
+            why = "close-check: flagged Upstox daily close"
+        if why is None:
+            used.append(dd)
+        else:
+            skipped[dd.isoformat()] = why
+    all_sessions = store.daily_sessions(nkey)
+    cal = SessionCalendar.from_sessions(all_sessions, configured_holidays=cfg.settings.market_session.holidays)
+    raw = sorted(e.expiry for e in weekly_expiries(all_sessions[0], max(day_bars) + timedelta(days=21),
+                                                   rcfg.weekly_expiry_rules, cal,
+                                                   observed=store.observed_expiries(nkey)))
+    used_set = set(used)
+    expiries: list[date] = []
+    corrections: list[str] = []
+    for e in raw:  # as S7 v2 / S8: an expiry on a SHORT session (Muhurat) moves to the previous full session
+        short = e in day_bars and sum(1 for t in day_bars[e] if time(9, 15) <= t <= time(15, 29)) < min_bars
+        if e in day_bars and e not in used_set and short:
+            prev = [x for x in used if x < e][-1:]
+            if prev:
+                corrections.append(f"{e} -> {prev[0]}")
+                expiries.append(prev[0])
+                continue
+        expiries.append(e)
+    expiries = sorted(set(expiries))
+    nd = _nifty_daily(store, nkey, rcfg.forecast)
+    v = rcfg.volatility
+    shares = trailing_overnight_shares(nd, lookback=v.overnight_lookback_sessions,
+                                       reliable_from=rcfg.forecast.reliable_open_from,
+                                       default=v.default_overnight_share)
+    vd = pd.read_sql("SELECT session_date, close FROM daily_candles WHERE instrument_key = ? AND complete = 1"
+                     " ORDER BY session_date", store.con, params=(vkey,))
+    vix_close = sorted((date.fromisoformat(str(x)), float(c)) for x, c in zip(vd["session_date"], vd["close"],
+                                                                               strict=True))
+
+    def vix_before(day: date) -> float | None:
+        i = bisect.bisect_left(vix_close, (day, -math.inf))
+        return vix_close[i - 1][1] if i else None
+
+    def expiry_of(day: date) -> date | None:
+        return next((e for e in expiries if e >= day), None)
+
+    def next_expiry_of(day: date) -> date | None:  # R5b: on an expiry day, the following weekly expiry
+        return next((e for e in expiries if e > day), None)
+
+    def share(day: date) -> float:
+        return shares.get(day, v.default_overnight_share)
+
+    def weights(day: date, expiry: date) -> list[float]:
+        return gap_weights(day, expiry, cal.is_trading_day, weekend_gap_weight(v.weekend_variance_multiple,
+                                                                                share(day)))
+
+    orb = cfg.strategies.strategies["orb_options"]
+    mk = Market(expiry_of=expiry_of, gap_weights=weights, overnight_share=share, r=v.risk_free_rate,
+                q=v.dividend_yield, strike_step=orb.strike_selection.strike_step)
+    sessions = {dd: make_session(dd, day_bars[dd], vix_bars.get(dd), vix_before(dd)) for dd in used}
+    return _S10History(sessions, mk, replace(mk, expiry_of=next_expiry_of), skipped, corrections)
+
+
+def _s10_history_candidates(cfg: BotConfig, rcfg: ResearchConfig, h: _S10History, days: Sequence[date], *,
+                            limits: S10Limits, breakeven: bool = False, expiry: str = "CURRENT"
+                            ) -> list[S10Candidate]:
+    """ORB candidates on history. ``expiry``: CURRENT (0DTE on expiry day), SKIP (R5a) or NEXT (R5b)."""
+    tick = rcfg.shadow.option_tick_size
+    fills = orb_study_fills(cfg, tick, S10.LOT_SIZE)
+    rules = shadow_rules(cfg, tick)["orb_options"]
+    orb_rule = sample_settings(cfg, rcfg).orb
+    cost_fn = ChargeCalculator(cfg.settings.costs).round_trip
+    trigger = S10.BREAKEVEN_TRIGGER if breakeven else None
+    out: list[S10Candidate] = []
+    for day in days:
+        s = h.sessions[day]
+        is_expiry = h.mk.expiry_of(day) == day
+        for e in our_entries(s, orb_rule, IST):
+            at = datetime.combine(day, bar_close(e.m))
+            key = f"ORB|{day.isoformat()}|{e.m}|{e.direction}"
+            refusal: str | None = None
+            if is_expiry and expiry == "SKIP":
+                refusal = "R5A_EXPIRY_DAY"
+            elif e.m >= SQUARE_OFF_BAR:
+                refusal = "AFTER_SQUARE_OFF"
+            p = Pricer(s, e.m, h.mk_next if is_expiry and expiry == "NEXT" else h.mk)
+            prep: S10Prepared | None = None
+            if refusal is None:
+                got = s10_prepare(e, p, fills, rules) if p.ok else "NO_PRICER"
+                if isinstance(got, str):
+                    refusal = got
+                else:
+                    prep = got
+
+            def size(budget: float, prep: S10Prepared | None = prep) -> tuple[int, float]:
+                assert prep is not None
+                return s10_size(entry=prep.ask0, stop=prep.lv.stop, lot=S10.LOT_SIZE, budget=budget,
+                                capital=limits.capital, exit_slip=fills.slippage, cost_fn=cost_fn,
+                                margin_buffer=limits.margin_buffer)
+
+            def outcome(qty: int, s: Session = s, e: Entry = e, p: Pricer = p, prep: S10Prepared | None = prep
+                        ) -> S10Outcome:
+                assert prep is not None
+                t, armed = s10_walk(s, e, p, fills, rules, prep, qty, be_trigger=trigger)
+                return S10Outcome(datetime.combine(e.day, bar_close(t.exit_m)), float(t.net), t.exit_reason,
+                                  ("breakeven_armed",) if armed else ())
+
+            out.append(S10Candidate(key, "orb_options", day, at, size, outcome, refusal,
+                                    {"expiry_day": is_expiry}))
+    return out
+
+
+def _s10_shadow_candidates(cfg: BotConfig, rcfg: ResearchConfig, store: ResearchStore, *, limits: S10Limits,
+                           breakeven: bool = False, expiry: str = "CURRENT",
+                           r5b_log: dict[str, Any] | None = None) -> list[S10Candidate]:
+    """The FILLED d2.1 shadow trades (ORB and VWAP + EMA) as candidates, re-sized with the bot's sizer."""
+    sc, nkey = rcfg.shadow, rcfg.instruments.nifty_index_key
+    rules = shadow_rules(cfg, sc.option_tick_size)
+    cost_fn = ChargeCalculator(cfg.settings.costs).round_trip
+    quotes = _quote_reader(store)
+    contracts = _option_contracts(store, nkey) if expiry == "NEXT" else []
+    trigger = S10.BREAKEVEN_TRIGGER if breakeven else None
+    out: list[S10Candidate] = []
+    for row in store.shadow_rows(S10.SHADOW_SIM_VERSION):
+        if row["status"] != "FILLED" or row["net"] is None:
+            continue
+        sid = str(row["strategy_id"])
+        r = rules[sid]
+        gen = datetime.fromisoformat(str(row["generated_at"]))
+        day = gen.date()
+        close_at = datetime.combine(day, SHADOW_SESSION_CLOSE, tzinfo=gen.tzinfo)
+        key = f"{sid}|{row['signal_id']}"
+        is_0dte = date.fromisoformat(str(row["expiry"])) == day
+        refusal: str | None = None
+        t = {k: row[k] for k in ("entry_ref", "stop", "target", "entry_price", "exit_price", "instrument_key")}
+        t["entry_time"] = datetime.fromisoformat(str(row["entry_time"]))
+        t["exit_time"] = datetime.fromisoformat(str(row["exit_time"]))
+        t["exit_reason"] = str(row["exit_reason"])
+        if is_0dte and expiry == "SKIP":
+            refusal = "R5A_EXPIRY_DAY"
+        elif is_0dte and expiry == "NEXT":
+            c = select_contract(float(row["spot"]), str(row["option_type"]), day + timedelta(days=1), contracts,
+                                mode=r.strike_mode, offset=r.strike_offset, step=r.strike_step)
+            log = r5b_log if r5b_log is not None else {}
+            log["expiry_day_trades"] = log.get("expiry_day_trades", 0) + 1
+            if c is None:
+                refusal = "R5B_NOT_AVAILABLE_NO_CONTRACT"
+            else:
+                start = gen - timedelta(seconds=r.max_quote_age_seconds + 1)
+                sim = shadow_simulate(gen, quotes(c.instrument_key, start, close_at), r, lot_size=c.lot_size,
+                                      cost_fn=cost_fn)
+                if sim.status != "FILLED":
+                    refusal = f"R5B_NOT_AVAILABLE_{sim.status}"
+                else:
+                    t = {"entry_ref": sim.entry_ref, "stop": sim.stop, "target": sim.target,
+                         "entry_price": sim.entry_price, "exit_price": sim.exit_price,
+                         "instrument_key": c.instrument_key, "entry_time": sim.entry_time,
+                         "exit_time": sim.exit_time, "exit_reason": str(sim.exit_reason)}
+            if refusal is None:
+                log["available"] = log.get("available", 0) + 1
+            else:
+                log.setdefault("not_available", {})[refusal] = log.get("not_available", {}).get(refusal, 0) + 1
+
+        def size(budget: float, t: dict[str, Any] = t, r: TradeRules = r) -> tuple[int, float]:
+            return s10_size(entry=float(t["entry_ref"]), stop=float(t["stop"]), lot=S10.LOT_SIZE, budget=budget,
+                            capital=limits.capital, exit_slip=r.slippage_ticks * r.tick_size, cost_fn=cost_fn,
+                            margin_buffer=limits.margin_buffer)
+
+        def outcome(qty: int, t: dict[str, Any] = t, r: TradeRules = r, close_at: datetime = close_at) -> S10Outcome:
+            entry, exit_ = float(t["entry_price"]), float(t["exit_price"])
+            exit_at, reason = t["exit_time"], t["exit_reason"]
+            flags: tuple[str, ...] = ()
+            if trigger is not None:
+                ref0, stop0 = float(t["entry_ref"]), float(t["stop"])
+                lv = Levels(ref0, stop0, None if t["target"] is None else float(t["target"]), ref0 - stop0)
+                qe = s10_resim(quotes(str(t["instrument_key"]), t["entry_time"], close_at), t["entry_time"], entry, lv,
+                               r, qty, cost_fn, be_trigger=trigger)
+                if qe is not None and qe.armed:
+                    flags = ("breakeven_armed",)
+                if qe is not None and qe.reason == S10_BREAKEVEN_STOP and qe.exit_time < exit_at:
+                    exit_at, exit_, reason = qe.exit_time, qe.exit_price, qe.reason
+            net = (exit_ - entry) * qty - cost_fn(qty, entry, exit_)
+            return S10Outcome(exit_at, round(net, 2), reason, flags)
+
+        out.append(S10Candidate(key, sid, day, t["entry_time"], size, outcome, refusal, {"zero_dte": is_0dte}))
+    return out
+
+
+def _s10(args: argparse.Namespace, cfg: BotConfig, rcfg: ResearchConfig, store: ResearchStore) -> int:
+    """Study S10 (docs/research/S10-prereg.md, s10.v1): R1, R3, R5a, R5b on 2022-2025 history (ORB); R2 on the
+    shadow outcomes (ORB + VWAP + EMA); R4 skipped (no BANKNIFTY data)."""
+    h = _s10_history(cfg, rcfg, store)
+    if h is None:
+        print("no NIFTY 1-minute history yet: run `python -m research history` first")
+        return 1
+    limits = s10_limits(cfg)
+    verdict_days = [d for d in sorted(h.sessions) if S10.VERDICT_FROM <= d <= S10.VERDICT_TO]
+    after_days = [d for d in sorted(h.sessions) if d >= S10.AFTER_S9_FROM]
+    base_p = S10Policy(S10.BASE)
+    policies = {
+        S10.R2: S10Policy(S10.R2, bot_max_entries=S10.R2_MAX_ENTRIES, bot_losses_in_a_row=S10.R2_LOSSES_IN_A_ROW),
+        S10.R2_CROSS_DAY: S10Policy(S10.R2_CROSS_DAY, bot_max_entries=S10.R2_MAX_ENTRIES,
+                                    bot_losses_in_a_row=S10.R2_LOSSES_IN_A_ROW, streak_across_days=True),
+        S10.R3: S10Policy(S10.R3, half_after_first_win=True, half_share=S10.R3_BUDGET_SHARE),
+        S10.R3_EXACT_HALF: S10Policy(S10.R3_EXACT_HALF, half_after_first_win=True, half_share=S10.R3_BUDGET_SHARE,
+                                     half_exact=True),
+    }
+
+    def history_runs(days: Sequence[date], names: Sequence[str]) -> dict[str, S10RunResult]:
+        def cands(**kw: Any) -> list[S10Candidate]:
+            return _s10_history_candidates(cfg, rcfg, h, days, limits=limits, **kw)
+        base = cands()
+        out = {S10.BASE: s10_run(base, base_p, limits)}
+        for n in names:
+            if n == S10.R1:
+                out[n] = s10_run(cands(breakeven=True), replace(base_p, name=n), limits)
+            elif n == S10.R5A:
+                out[n] = s10_run(cands(expiry="SKIP"), replace(base_p, name=n), limits)
+            elif n == S10.R5B:
+                out[n] = s10_run(cands(expiry="NEXT"), replace(base_p, name=n), limits)
+            else:
+                out[n] = s10_run(base, policies[n], limits)
+        return out
+
+    hist = history_runs(verdict_days, [S10.R1, S10.R2, S10.R3, S10.R3_EXACT_HALF, S10.R5A, S10.R5B])
+    after = history_runs(after_days, [S10.R1, S10.R3, S10.R5A, S10.R5B]) if after_days else {}
+    r5b_log: dict[str, Any] = {}
+    sh_base = _s10_shadow_candidates(cfg, rcfg, store, limits=limits)
+    shadow = {S10.BASE: s10_run(sh_base, base_p, limits)}
+    for n in (S10.R2, S10.R2_CROSS_DAY, S10.R3, S10.R3_EXACT_HALF):
+        shadow[n] = s10_run(sh_base, policies[n], limits)
+    shadow[S10.R1] = s10_run(_s10_shadow_candidates(cfg, rcfg, store, limits=limits, breakeven=True),
+                             replace(base_p, name=S10.R1), limits)
+    shadow[S10.R5A] = s10_run(_s10_shadow_candidates(cfg, rcfg, store, limits=limits, expiry="SKIP"),
+                              replace(base_p, name=S10.R5A), limits)
+    shadow[S10.R5B] = s10_run(_s10_shadow_candidates(cfg, rcfg, store, limits=limits, expiry="NEXT", r5b_log=r5b_log),
+                              replace(base_p, name=S10.R5B), limits)
+    bank = {t: store.con.execute(f"SELECT COUNT(*) FROM {t} WHERE instrument_key LIKE '%Bank%'"  # noqa: S608
+                                 " OR instrument_key LIKE '%BANK%'").fetchone()[0]
+            for t in ("minute_candles", "daily_candles")}
+    bank["contracts_underlying"] = store.con.execute("SELECT COUNT(*) FROM contracts WHERE underlying_key LIKE"
+                                                     " '%Bank%' OR underlying_key LIKE '%BANK%'").fetchone()[0]
+    days_sh = sorted({c.day for c in sh_base})
+    data = {
+        "history_verdict": {"from": verdict_days[0].isoformat() if verdict_days else None,
+                            "to": verdict_days[-1].isoformat() if verdict_days else None,
+                            "sessions": len(verdict_days)},
+        "history_after_s9": {"sessions": len(after_days), "days": [d.isoformat() for d in after_days]},
+        "s9_test_period_not_used": f"{S10.S9_TEST_FROM} .. {S10.S9_TEST_TO} (1-minute history never loaded)",
+        "skipped_sessions": h.skipped,
+        "expiry_corrections": h.corrections,
+        "shadow": {"candidates": len(sh_base), "first_day": days_sh[0].isoformat() if days_sh else None,
+                   "last_day": days_sh[-1].isoformat() if days_sh else None, "sessions": len(days_sh),
+                   "by_strategy": dict(Counter(c.strategy for c in sh_base)), "sim_version": S10.SHADOW_SIM_VERSION,
+                   "r5b": r5b_log},
+        "banknifty_rows": bank,
+        "limits": vars(limits),
+        "lot_size": S10.LOT_SIZE,
+    }
+    rep = s10_build(history=hist, after_s9=after, shadow=shadow, data=data)
+    body = json.dumps(rep, indent=1, default=str)
+    store.save_report("s10_rule_changes", body)
+    print(body if args.json else s10_render(rep))
+    return 0
+
+
 def _fixed_expiry(expiry: date) -> Callable[[date], date | None]:
     """``Market.expiry_of`` for one contract: always its own expiry."""
     def of(_day: date) -> date | None:
@@ -1812,6 +2139,8 @@ def _dispatch(args: argparse.Namespace, cfg: BotConfig, rcfg: ResearchConfig, st
         return _breakout_strength_study(args, cfg, rcfg, store)
     if cmd == "s9":
         return _s9(args, cfg, rcfg, store)
+    if cmd == "s10":
+        return _s10(args, cfg, rcfg, store)
     if cmd == "mc-drawdown":
         return _mc_drawdown(args, store)
     if cmd == "pricer-check":
