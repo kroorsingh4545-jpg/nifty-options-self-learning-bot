@@ -54,10 +54,10 @@ async def test_missing_holiday_calendar_for_the_year_blocks_entries() -> None:
 
     from core.clock import IST
 
-    h = Harness(datetime(2027, 1, 5, 10, 0, tzinfo=IST))  # a Tuesday; no 2027 holidays configured
+    h = Harness(datetime(2028, 1, 4, 10, 0, tzinfo=IST))  # a Tuesday; no 2028 holidays configured
     h.tick(CE.instrument_key, 100.0)
     d = await h.decide("vwap_ema")
-    assert not d.approved and any("no NSE holiday calendar configured for 2027" in r for r in d.reasons), d.reasons
+    assert not d.approved and any("no NSE holiday calendar configured for 2028" in r for r in d.reasons), d.reasons
 
 
 async def test_kill_switch_blocks_entries() -> None:

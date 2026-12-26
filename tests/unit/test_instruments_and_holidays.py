@@ -310,13 +310,56 @@ def datetime_at(y: int, mo: int, d: int, h: int, mi: int) -> Any:
 
 def test_2026_nse_holidays_loaded() -> None:
     s = CFG.settings.market_session
-    assert len(s.holidays) == 16
+    assert len([d for d in s.holidays if d.year == 2026]) == 16
     assert all(d.weekday() < 5 for d in s.holidays)
     for d in (date(2026, 1, 15), date(2026, 1, 26), date(2026, 11, 10), date(2026, 11, 24), date(2026, 12, 25)):
         assert d in s.holidays and not s.is_trading_day(d)
     assert s.is_trading_day(date(2026, 11, 23))
     assert not s.is_open(datetime_at(2026, 11, 24, 10, 0))
-    assert s.holidays_known_for(2026) and not s.holidays_known_for(2027)
+    assert s.holidays_known_for(2026) and not s.holidays_known_for(2028)
+
+
+# NSE circular NSE/FAOP/78112 dated 22 Dec 2026 (F&O segment).
+HOLIDAYS_2027 = (date(2027, 1, 26), date(2027, 3, 10), date(2027, 3, 22), date(2027, 3, 26), date(2027, 4, 14),
+                 date(2027, 4, 15), date(2027, 4, 19), date(2027, 5, 17), date(2027, 6, 16), date(2027, 10, 29))
+
+
+def test_2027_nse_holidays_loaded() -> None:
+    s = CFG.settings.market_session
+    assert tuple(d for d in s.holidays if d.year == 2027) == HOLIDAYS_2027
+    assert s.holidays_known_for(2027)
+    for d in HOLIDAYS_2027:
+        assert not s.is_trading_day(d) and not s.is_open(datetime_at(d.year, d.month, d.day, 10, 0))
+    # Diwali Laxmi Pujan (Fri 29 Oct 2027) has an evening Muhurat session: the bot must not trade it.
+    assert not s.is_open(datetime_at(2027, 10, 29, 18, 15))
+    assert s.is_trading_day(date(2027, 1, 25)) and s.is_trading_day(date(2027, 10, 28))
+
+
+def test_republic_day_2027_moves_the_weekly_expiry_to_monday_25_jan() -> None:
+    from backtest.synthetic_data import weekly_expiry
+    from research.config import load_research_config
+    from research.sessions import SessionCalendar, weekly_expiries
+
+    s = CFG.settings.market_session
+    assert date(2027, 1, 26).weekday() == 1 and date(2027, 1, 25).weekday() == 0  # Tue holiday, Mon before
+    # Research calendar (future dates fall back to the configured holidays).
+    cal = SessionCalendar.from_sessions([], configured_holidays=s.holidays)
+    got = weekly_expiries(date(2027, 1, 18), date(2027, 2, 2), load_research_config().weekly_expiry_rules, cal)
+    assert [(e.expiry, e.rule_date, e.shifted) for e in got] == [
+        (date(2027, 1, 19), date(2027, 1, 19), False),
+        (date(2027, 1, 25), date(2027, 1, 26), True),
+        (date(2027, 2, 2), date(2027, 2, 2), False),
+    ]
+    # Backtest synthetic calendar.
+    assert weekly_expiry(date(2027, 1, 20), s) == date(2027, 1, 25)
+    assert weekly_expiry(date(2027, 1, 25), s) == date(2027, 1, 25)
+    assert weekly_expiry(date(2027, 1, 26), s) == date(2027, 2, 2)
+    # Live bot: the expiry comes from the Upstox instrument list, so a Monday contract is used as listed.
+    m = master(option_contract(24500, "CE", "2027-01-25"), option_contract(24500, "CE", "2027-02-02",
+                                                                            key="NSE_FO|24500CE-02FEB"),
+               today=date(2027, 1, 20))
+    assert m.nearest_option_expiry(date(2027, 1, 20)) == date(2027, 1, 25)
+    assert m.nearest_option_expiry(date(2027, 1, 26)) == date(2027, 2, 2)
 
 
 @pytest.mark.parametrize(("value", "msg"), [(["2026-11-07"], "weekdays"), (["2026-11-10", "2026-11-10"], "duplicate"),
@@ -333,9 +376,9 @@ def test_invalid_holiday_in_yaml_refuses_to_load(config_dir: Any, edit_yaml: Any
 
 
 async def test_bot_warns_when_year_has_no_holidays(caplog: pytest.LogCaptureFixture) -> None:
-    sim = Sim(datetime_at(2027, 1, 4, 9, 0), instruments=[
-        parse_instrument(option_contract(24500, "CE", "2027-01-12")),
-        parse_instrument(future_contract("2027-01-25", "NSE_FO|JAN27"))])
+    sim = Sim(datetime_at(2028, 1, 3, 9, 0), instruments=[  # Monday; 2028 not listed
+        parse_instrument(option_contract(24500, "CE", "2028-01-11")),
+        parse_instrument(future_contract("2028-01-25", "NSE_FO|JAN28"))])
     with caplog.at_level(logging.CRITICAL):
         await sim.bot.prepare()
     assert any("no NSE trading holidays configured" in r.getMessage() for r in caplog.records)
