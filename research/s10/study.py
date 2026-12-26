@@ -182,6 +182,9 @@ def render_markdown(rep: Mapping[str, Any]) -> str:
     out += ["", "Refusals by rule (history):", ""]
     for n, s in h.items():
         out.append(f"* {n}: {s['refused']}")
+    out += ["", "Refusals by rule (shadow):", ""]
+    for n, s in sh.items():
+        out.append(f"* {n}: {s['refused']}")
     out += ["", "Exit reasons (history):", ""]
     for n, s in h.items():
         out.append(f"* {n}: {s['exit_reasons']}")

@@ -5,7 +5,7 @@ from __future__ import annotations
 
 import math
 from collections.abc import Sequence
-from datetime import date, datetime, timedelta
+from datetime import date, datetime, time, timedelta
 from pathlib import Path
 
 import numpy as np
@@ -347,6 +347,19 @@ def test_verdict_rule() -> None:
                    dd_share_max=0.7)["verdict"] == FAIL  # DD only -29 %
     assert verdict({"mean_r": 9.0, "ci_low": 1.0, "max_drawdown": 0.0}, base, same_trades=True,
                    dd_share_max=0.7)["verdict"] == NO_EFFECT
+
+
+# ---------------------------------------------------------------- session rule
+def test_stray_bars_outside_the_session_are_ignored_before_the_session_rule() -> None:
+    from research.orb_study.data import exclusion_reason
+    from research.s10.data import clip_to_session
+
+    full = {(datetime(2022, 4, 1, 9, 15) + timedelta(minutes=k)).time(): (1.0, 1.0, 1.0, 1.0) for k in range(375)}
+    with_strays = {time(9, 7): (1.0, 1.0, 1.0, 1.0), **full, time(15, 59): (1.0, 1.0, 1.0, 1.0)}
+    assert exclusion_reason(with_strays, min_bars=370) is not None  # E1's check alone would drop the day
+    assert clip_to_session(with_strays) == full and exclusion_reason(clip_to_session(with_strays), min_bars=370) is None
+    short = {t: b for t, b in full.items() if t <= time(12, 29)}  # a special short session stays excluded
+    assert exclusion_reason(clip_to_session(short), min_bars=370) is not None
 
 
 # ---------------------------------------------------------------- registration

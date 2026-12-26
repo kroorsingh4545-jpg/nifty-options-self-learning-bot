@@ -162,6 +162,7 @@ from research.s9.features import decision_rows as s9_decision_rows
 from research.s9.study import Dataset, final_stage, validation_stage
 from research.s9.study import render_markdown as render_s9
 from research.s10 import registration as S10
+from research.s10.data import clip_to_session as s10_clip
 from research.s10.engine import Candidate as S10Candidate
 from research.s10.engine import Limits as S10Limits
 from research.s10.engine import Outcome as S10Outcome
@@ -1439,6 +1440,7 @@ class _S10History:
     mk_next: Market
     skipped: dict[str, str]
     corrections: list[str]
+    stray_bars: dict[str, int]
 
 
 def _s10_history(cfg: BotConfig, rcfg: ResearchConfig, store: ResearchStore) -> _S10History | None:
@@ -1447,10 +1449,17 @@ def _s10_history(cfg: BotConfig, rcfg: ResearchConfig, store: ResearchStore) -> 
     nkey, vkey = rcfg.instruments.nifty_index_key, rcfg.instruments.india_vix_key
     day_bars: dict[date, dict[time, tuple[float, float, float, float]]] = {}
     vix_bars: dict[date, dict[time, float]] = {}
+    raw_bars: dict[date, dict[time, tuple[float, float, float, float]]] = {}
     for a, b in ((S10.VERDICT_FROM, S10.VERDICT_TO), (S10.AFTER_S9_FROM, None)):
-        day_bars.update(_index_minutes(store, nkey, a, b))
-        vix_bars.update({dd: {t: x[3] for t, x in bars.items()}
+        raw_bars.update(_index_minutes(store, nkey, a, b))
+        vix_bars.update({dd: {t: x[3] for t, x in s10_clip(bars).items()}
                          for dd, bars in _index_minutes(store, vkey, a, b).items()})
+    stray = {dd.isoformat(): len(bars) - len(s10_clip(bars)) for dd, bars in raw_bars.items()
+             if len(s10_clip(bars)) != len(bars)}
+    for dd, bars in raw_bars.items():  # registration section 3: bars outside 09:15-15:29 are ignored first
+        day_bars[dd] = s10_clip(bars)
+        if not day_bars[dd]:
+            day_bars[dd] = bars  # nothing inside the session (e.g. Muhurat): kept as is, so it is excluded below
     if not day_bars:
         return None
     assert not any(S10.S9_TEST_FROM <= dd <= S10.S9_TEST_TO for dd in day_bars), "S9 TEST history loaded"
@@ -1515,7 +1524,7 @@ def _s10_history(cfg: BotConfig, rcfg: ResearchConfig, store: ResearchStore) -> 
     mk = Market(expiry_of=expiry_of, gap_weights=weights, overnight_share=share, r=v.risk_free_rate,
                 q=v.dividend_yield, strike_step=orb.strike_selection.strike_step)
     sessions = {dd: make_session(dd, day_bars[dd], vix_bars.get(dd), vix_before(dd)) for dd in used}
-    return _S10History(sessions, mk, replace(mk, expiry_of=next_expiry_of), skipped, corrections)
+    return _S10History(sessions, mk, replace(mk, expiry_of=next_expiry_of), skipped, corrections, stray)
 
 
 def _s10_history_candidates(cfg: BotConfig, rcfg: ResearchConfig, h: _S10History, days: Sequence[date], *,
@@ -1706,6 +1715,8 @@ def _s10(args: argparse.Namespace, cfg: BotConfig, rcfg: ResearchConfig, store: 
         "s9_test_period_not_used": f"{S10.S9_TEST_FROM} .. {S10.S9_TEST_TO} (1-minute history never loaded)",
         "skipped_sessions": h.skipped,
         "expiry_corrections": h.corrections,
+        "stray_bars_ignored": {"sessions": len(h.stray_bars), "bars": sum(h.stray_bars.values()),
+                               "first": min(h.stray_bars, default=None), "last": max(h.stray_bars, default=None)},
         "shadow": {"candidates": len(sh_base), "first_day": days_sh[0].isoformat() if days_sh else None,
                    "last_day": days_sh[-1].isoformat() if days_sh else None, "sessions": len(days_sh),
                    "by_strategy": dict(Counter(c.strategy for c in sh_base)), "sim_version": S10.SHADOW_SIM_VERSION,
