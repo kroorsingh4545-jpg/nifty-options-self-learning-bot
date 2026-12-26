@@ -96,7 +96,7 @@ def test_preflight_refuses_a_newer_schema_or_a_research_database(tmp_path: Path)
 
 def test_missing_holidays_and_non_trading_days_only_warn(tmp_path: Path) -> None:
     cfg = paper_cfg(tmp_path)
-    by = {c.name: c for c in preflight(cfg, now=at(9, 14, day=(2027, 1, 2)))}  # a Saturday in an unlisted year
+    by = {c.name: c for c in preflight(cfg, now=at(9, 14, day=(2028, 1, 1)))}  # a Saturday in an unlisted year
     for name in ("NSE holiday calendar", "Trading day"):
         assert not by[name].ok and not by[name].fatal
 

@@ -12,8 +12,9 @@ market_session:
   market_open: "09:15"
   market_close: "15:30"
   # NSE trading holidays (weekday closures) for the Equity Derivatives segment.
-  # Source: NSE trading-holiday circular for calendar year 2026, plus NSE's
+  # Source 2026: NSE trading-holiday circular for calendar year 2026, plus NSE's
   # 12 Jan 2026 notice adding 15 Jan (Maharashtra municipal elections).
+  # Source 2027: NSE circular NSE/FAOP/78112 dated 22 Dec 2026 (F&O segment).
   # Add next year's dates as soon as NSE publishes them (usually December):
   # the bot logs CRITICAL at startup if the current year has no entries.
   # Quoted so YAML keeps them as strings.
@@ -34,6 +35,16 @@ market_session:
     - "2026-11-10"   # Diwali - Balipratipada
     - "2026-11-24"   # Prakash Gurpurb Sri Guru Nanak Dev
     - "2026-12-25"   # Christmas
+    - "2027-01-26"   # Republic Day
+    - "2027-03-10"   # Id-Ul-Fitr
+    - "2027-03-22"   # Holi
+    - "2027-03-26"   # Good Friday
+    - "2027-04-14"   # Dr. Baba Saheb Ambedkar Jayanti
+    - "2027-04-15"   # Shri Ram Navami
+    - "2027-04-19"   # Shri Mahavir Jayanti
+    - "2027-05-17"   # Bakri Id
+    - "2027-06-16"   # Muharram
+    - "2027-10-29"   # Diwali Laxmi Pujan (Muhurat session: the bot must NOT trade)
 
 instruments:
   nifty_index_key: "NSE_INDEX|Nifty 50"

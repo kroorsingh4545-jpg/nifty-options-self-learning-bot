@@ -283,8 +283,8 @@ def test_strategy_subset_runs_only_that_strategy(cfg: BotConfig, dataset: Histor
 
 
 def test_year_without_holidays_is_refused(cfg: BotConfig) -> None:
-    ds = generate_synthetic_dataset(replace(SPEC, start=date(2027, 1, 4), days=1))
-    with pytest.raises(BacktestDataError, match="no NSE holidays configured for 2027"):
+    ds = generate_synthetic_dataset(replace(SPEC, start=date(2028, 1, 3), days=1))  # Monday; 2028 not listed
+    with pytest.raises(BacktestDataError, match="no NSE holidays configured for 2028"):
         Backtester(cfg, ds)
 
 
